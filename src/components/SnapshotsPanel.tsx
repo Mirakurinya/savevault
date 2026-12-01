@@ -7,6 +7,8 @@ import {
   Hash,
   Loader2,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -24,6 +26,7 @@ import {
   listSnapshots,
   openPathInExplorer,
   restoreSnapshot,
+  toggleSnapshotPinned,
   updateSnapshotMetadata,
 } from "../api/tauri";
 import type { GameChangeStatus, GameWithPaths, SnapshotRecord } from "../types";
@@ -45,6 +48,8 @@ interface NoticeBanner {
   kind: "success" | "info";
   text: string;
 }
+
+type HistoryFilter = "all" | "pinned";
 
 const PRESET_TAGS = [
   { value: "manual", label: "Ручной" },
@@ -91,6 +96,7 @@ export function SnapshotsPanel({
   const [customTag, setCustomTag] = useState<string>("");
   const [note, setNote] = useState<string>("");
   const [filterQuery, setFilterQuery] = useState<string>("");
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>("all");
   const [notice, setNotice] = useState<NoticeBanner | null>(null);
 
   const [confirmRestoreId, setConfirmRestoreId] = useState<number | null>(null);
@@ -129,6 +135,7 @@ export function SnapshotsPanel({
     setEditingId(null);
     setNotice(null);
     setFilterQuery("");
+    setHistoryFilter("all");
     loadSnapshotData(game.id, false);
   }, [game.id, loadSnapshotData]);
 
@@ -202,6 +209,37 @@ export function SnapshotsPanel({
     }
   };
 
+  const handleTogglePin = async (snap: SnapshotRecord) => {
+    setNotice(null);
+    setConfirmDeleteId(null);
+    setBusySnapshotId(snap.id);
+    try {
+      const updated = await toggleSnapshotPinned(snap.id, !snap.pinned);
+      setSnapshots((prev) => {
+        const mapped = prev.map((s) => (s.id === snap.id ? updated : s));
+        return [...mapped].sort((a, b) => {
+          if (a.pinned !== b.pinned) {
+            return a.pinned ? -1 : 1;
+          }
+          if (b.createdAt !== a.createdAt) {
+            return b.createdAt - a.createdAt;
+          }
+          return b.id - a.id;
+        });
+      });
+      setNotice({
+        kind: "info",
+        text: updated.pinned
+          ? "Точка сохранения закреплена — защищена от авторотации и случайного удаления."
+          : "Закрепление снято.",
+      });
+    } catch (err) {
+      onError(extractErrorMessage(err));
+    } finally {
+      setBusySnapshotId(null);
+    }
+  };
+
   const startEditing = (snap: SnapshotRecord) => {
     setConfirmDeleteId(null);
     setConfirmRestoreId(null);
@@ -231,19 +269,28 @@ export function SnapshotsPanel({
     }
   };
 
+  const pinnedCount = useMemo(
+    () => snapshots.filter((s) => s.pinned).length,
+    [snapshots]
+  );
+
   const filteredSnapshots = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
-    if (!q) {
-      return snapshots;
-    }
-    return snapshots.filter(
-      (s) =>
+    return snapshots.filter((s) => {
+      if (historyFilter === "pinned" && !s.pinned) {
+        return false;
+      }
+      if (!q) {
+        return true;
+      }
+      return (
         s.note.toLowerCase().includes(q) ||
         s.tag.toLowerCase().includes(q) ||
         tagLabel(s.tag).toLowerCase().includes(q) ||
         s.contentHash.toLowerCase().includes(q)
-    );
-  }, [snapshots, filterQuery]);
+      );
+    });
+  }, [snapshots, filterQuery, historyFilter]);
 
   const totalArchiveSize = useMemo(
     () => snapshots.reduce((sum, s) => sum + s.sizeBytes, 0),
@@ -390,7 +437,7 @@ export function SnapshotsPanel({
 
       <section>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <h3 className="text-xs font-semibold tracking-wide text-zinc-300 uppercase">
               История снапшотов ({snapshots.length})
             </h3>
@@ -398,6 +445,33 @@ export function SnapshotsPanel({
               <span className="font-mono-path text-[11px] text-zinc-500">
                 Архивы: {formatBytes(totalArchiveSize)}
               </span>
+            )}
+            {pinnedCount > 0 && (
+              <div className="flex items-center rounded-md border border-zinc-800 bg-zinc-900/80 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter("all")}
+                  className={`rounded px-2 py-0.5 transition-colors ${
+                    historyFilter === "all"
+                      ? "bg-zinc-800 text-zinc-100"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  Все ({snapshots.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryFilter("pinned")}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                    historyFilter === "pinned"
+                      ? "bg-zinc-800 text-indigo-300"
+                      : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Pin className="h-3 w-3" />
+                  Закрепленные ({pinnedCount})
+                </button>
+              </div>
             )}
           </div>
 
@@ -450,15 +524,23 @@ export function SnapshotsPanel({
                 <div
                   key={snap.id}
                   className={`rounded-lg border transition-colors ${
-                    isCurrentState
-                      ? "border-emerald-500/30 bg-zinc-900/60"
-                      : "border-zinc-800/80 bg-zinc-900/35 hover:border-zinc-700/80"
+                    snap.pinned
+                      ? "border-indigo-500/40 bg-zinc-900/65"
+                      : isCurrentState
+                        ? "border-emerald-500/30 bg-zinc-900/60"
+                        : "border-zinc-800/80 bg-zinc-900/35 hover:border-zinc-700/80"
                   }`}
                 >
                   <div className="p-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
+                          {snap.pinned && (
+                            <span className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300">
+                              <Pin className="h-2.5 w-2.5" />
+                              Закреплен
+                            </span>
+                          )}
                           <span
                             className={`rounded border px-2 py-0.5 text-[11px] font-medium ${tagBadgeClasses(
                               snap.tag
@@ -560,6 +642,34 @@ export function SnapshotsPanel({
                       <div className="flex shrink-0 items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() => handleTogglePin(snap)}
+                          disabled={isBusy || isCreating}
+                          title={
+                            snap.pinned
+                              ? "Снять закрепление"
+                              : "Закрепить важную точку сохранения (защита от авторотации и удаления)"
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors disabled:opacity-50 ${
+                            snap.pinned
+                              ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"
+                              : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                          }`}
+                        >
+                          {snap.pinned ? (
+                            <>
+                              <PinOff className="h-3.5 w-3.5" />
+                              Открепить
+                            </>
+                          ) : (
+                            <>
+                              <Pin className="h-3.5 w-3.5" />
+                              Закрепить
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => handleOpenArchive(snap.archivePath)}
                           title="Показать архив в проводнике"
                           className="rounded-md border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
@@ -592,8 +702,13 @@ export function SnapshotsPanel({
                             setEditingId(null);
                             setConfirmDeleteId(isConfirmingDelete ? null : snap.id);
                           }}
-                          disabled={isBusy || isCreating}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-400 transition-colors hover:border-red-500/40 hover:text-red-400 disabled:opacity-50"
+                          disabled={isBusy || isCreating || snap.pinned}
+                          title={
+                            snap.pinned
+                              ? "Закрепленный снапшот защищен от удаления. Сначала снимите закрепление."
+                              : "Удалить архив снапшота"
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-400 transition-colors hover:border-red-500/40 hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-35"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           Удалить

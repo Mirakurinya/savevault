@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDownToLine,
   CheckCircle2,
+  Code2,
   FileCode,
   FolderOpen,
+  GitCompareArrows,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -16,8 +19,10 @@ import {
 import {
   extractErrorMessage,
   listGameConfigs,
+  listSnapshots,
   openPathInExplorer,
   readConfigFile,
+  readConfigFromSnapshot,
   saveConfigFile,
   validateConfigContent,
 } from "../api/tauri";
@@ -26,14 +31,19 @@ import type {
   ConfigFileInfo,
   ConfigValidationResult,
   GameWithPaths,
+  SnapshotConfigFile,
+  SnapshotRecord,
 } from "../types";
-import { formatBytes, formatDateTime } from "../utils/format";
+import { buildCollapsedDiffRows, computeLineDiff } from "../utils/diff";
+import { formatBytes, formatDateTime, tagLabel } from "../utils/format";
 
 interface ConfigEditorPanelProps {
   game: GameWithPaths;
   onConfigSaved: () => Promise<void>;
   onError: (message: string) => void;
 }
+
+type EditorViewMode = "edit" | "diff";
 
 function formatBadgeClasses(format: string): string {
   switch (format) {
@@ -52,12 +62,21 @@ function formatBadgeClasses(format: string): string {
   }
 }
 
+function snapshotOptionLabel(snap: SnapshotRecord): string {
+  const pinMark = snap.pinned ? "[Закреплен] " : "";
+  const noteSuffix = snap.note.trim()
+    ? ` — ${snap.note.trim().slice(0, 42)}`
+    : "";
+  return `${pinMark}${tagLabel(snap.tag)} · ${formatDateTime(snap.createdAt)}${noteSuffix}`;
+}
+
 export function ConfigEditorPanel({
   game,
   onConfigSaved,
   onError,
 }: ConfigEditorPanelProps) {
   const [files, setFiles] = useState<ConfigFileInfo[]>([]);
+  const [snapshots, setSnapshots] = useState<SnapshotRecord[]>([]);
   const [isLoadingList, setIsLoadingList] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -65,6 +84,12 @@ export function ConfigEditorPanel({
   const [loadedFile, setLoadedFile] = useState<ConfigFileContent | null>(null);
   const [draftContent, setDraftContent] = useState<string>("");
   const [isLoadingFile, setIsLoadingFile] = useState(false);
+
+  const [viewMode, setViewMode] = useState<EditorViewMode>("edit");
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState<number | null>(null);
+  const [snapshotConfig, setSnapshotConfig] = useState<SnapshotConfigFile | null>(null);
+  const [isLoadingSnapshotConfig, setIsLoadingSnapshotConfig] = useState(false);
+  const [onlyChangedLines, setOnlyChangedLines] = useState(false);
 
   const [validation, setValidation] = useState<ConfigValidationResult | null>(null);
   const [isValidating, setIsValidating] = useState(false);
@@ -74,20 +99,32 @@ export function ConfigEditorPanel({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
 
-  const loadConfigList = useCallback(
+  const loadConfigListAndSnapshots = useCallback(
     async (gameId: number, keepSelection: boolean) => {
       setIsLoadingList(true);
       try {
-        const list = await listGameConfigs(gameId);
+        const [list, snaps] = await Promise.all([
+          listGameConfigs(gameId),
+          listSnapshots(gameId),
+        ]);
         setFiles(list);
+        setSnapshots(snaps);
+
         if (!keepSelection) {
           setSelectedPath(list.length > 0 ? list[0].path : null);
+          setSelectedSnapshotId(snaps.length > 0 ? snaps[0].id : null);
         } else {
           setSelectedPath((current) => {
             if (current && list.some((f) => f.path === current)) {
               return current;
             }
             return list.length > 0 ? list[0].path : null;
+          });
+          setSelectedSnapshotId((current) => {
+            if (current && snaps.some((s) => s.id === current)) {
+              return current;
+            }
+            return snaps.length > 0 ? snaps[0].id : null;
           });
         }
       } catch (err) {
@@ -106,14 +143,17 @@ export function ConfigEditorPanel({
     setValidation(null);
     setSaveNotice(null);
     setSearchQuery("");
-    loadConfigList(game.id, false);
-  }, [game.id, loadConfigList]);
+    setSnapshotConfig(null);
+    setViewMode("edit");
+    loadConfigListAndSnapshots(game.id, false);
+  }, [game.id, loadConfigListAndSnapshots]);
 
   useEffect(() => {
     if (!selectedPath) {
       setLoadedFile(null);
       setDraftContent("");
       setValidation(null);
+      setSnapshotConfig(null);
       return;
     }
 
@@ -150,6 +190,37 @@ export function ConfigEditorPanel({
   }, [game.id, selectedPath, onError]);
 
   useEffect(() => {
+    if (!selectedPath || !selectedSnapshotId) {
+      setSnapshotConfig(null);
+      return;
+    }
+
+    let active = true;
+    setIsLoadingSnapshotConfig(true);
+    readConfigFromSnapshot(game.id, selectedSnapshotId, selectedPath)
+      .then((res) => {
+        if (active) {
+          setSnapshotConfig(res);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setSnapshotConfig(null);
+          onError(extractErrorMessage(err));
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setIsLoadingSnapshotConfig(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [game.id, selectedPath, selectedSnapshotId, onError]);
+
+  useEffect(() => {
     if (!loadedFile) {
       return;
     }
@@ -180,6 +251,24 @@ export function ConfigEditorPanel({
 
   const isDirty = loadedFile !== null && draftContent !== loadedFile.content;
   const lineCount = useMemo(() => draftContent.split("\n").length, [draftContent]);
+
+  const diffResult = useMemo(() => {
+    if (!loadedFile || !snapshotConfig) {
+      return null;
+    }
+    const baseText = snapshotConfig.found ? (snapshotConfig.content ?? "") : "";
+    return computeLineDiff(baseText, draftContent);
+  }, [loadedFile, snapshotConfig, draftContent]);
+
+  const displayedDiffRows = useMemo(() => {
+    if (!diffResult) {
+      return [];
+    }
+    if (!onlyChangedLines) {
+      return diffResult.lines;
+    }
+    return buildCollapsedDiffRows(diffResult.lines, 3);
+  }, [diffResult, onlyChangedLines]);
 
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -221,6 +310,17 @@ export function ConfigEditorPanel({
     }
   };
 
+  const handleApplySnapshotVersion = () => {
+    if (!snapshotConfig || !snapshotConfig.found || snapshotConfig.content === null) {
+      return;
+    }
+    setDraftContent(snapshotConfig.content);
+    setViewMode("edit");
+    setSaveNotice(
+      "Версия из снапшота загружена в редактор. Нажмите «Сохранить с бэкапом», чтобы записать ее на диск."
+    );
+  };
+
   const handleSave = useCallback(async () => {
     if (!loadedFile || !isDirty || isSaving) {
       return;
@@ -246,13 +346,22 @@ export function ConfigEditorPanel({
           : null
       );
       setSaveNotice(result.message);
-      await Promise.all([loadConfigList(game.id, true), onConfigSaved()]);
+      await Promise.all([loadConfigListAndSnapshots(game.id, true), onConfigSaved()]);
     } catch (err) {
       onError(extractErrorMessage(err));
     } finally {
       setIsSaving(false);
     }
-  }, [loadedFile, isDirty, isSaving, draftContent, game.id, loadConfigList, onConfigSaved, onError]);
+  }, [
+    loadedFile,
+    isDirty,
+    isSaving,
+    draftContent,
+    game.id,
+    loadConfigListAndSnapshots,
+    onConfigSaved,
+    onError,
+  ]);
 
   const handleReset = () => {
     if (!loadedFile) {
@@ -315,13 +424,13 @@ export function ConfigEditorPanel({
           Текстовые конфиги не найдены
         </h3>
         <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-zinc-500">
-          В отслеживаемых путях игры не обнаружены текстовые файлы формата JSON, INI, TOML или
-          XML (до 2 МБ). Вы можете добавить папку или отдельный файл конфига на вкладке «Пути
-          сохранений».
+          В отслеживаемых путях игры не обнаружены текстовые файлы формата JSON, INI, TOML, XML
+          или CFG (до 2 МБ). Вы можете добавить папку или отдельный файл конфига на вкладке
+          «Пути сохранений».
         </p>
         <button
           type="button"
-          onClick={() => loadConfigList(game.id, false)}
+          onClick={() => loadConfigListAndSnapshots(game.id, false)}
           className="mt-4 inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-800"
         >
           <RefreshCw className="h-3.5 w-3.5" />
@@ -347,8 +456,8 @@ export function ConfigEditorPanel({
           </div>
           <button
             type="button"
-            onClick={() => loadConfigList(game.id, true)}
-            title="Обновить список файлов"
+            onClick={() => loadConfigListAndSnapshots(game.id, true)}
+            title="Обновить список файлов и снапшотов"
             className="rounded-md border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -468,6 +577,39 @@ export function ConfigEditorPanel({
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <div className="flex items-center rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("edit")}
+                    className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                      viewMode === "edit"
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Code2 className="h-3.5 w-3.5" />
+                    Редактор
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode("diff")}
+                    className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
+                      viewMode === "diff"
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <GitCompareArrows className="h-3.5 w-3.5" />
+                    Сравнение
+                    {diffResult && diffResult.hasChanges && (
+                      <span className="font-mono-path ml-0.5 flex items-center gap-1 text-[10px]">
+                        <span className="text-emerald-400">+{diffResult.addedCount}</span>
+                        <span className="text-red-400">-{diffResult.removedCount}</span>
+                      </span>
+                    )}
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={() => handleOpenFileInExplorer(loadedFile.path)}
@@ -477,36 +619,40 @@ export function ConfigEditorPanel({
                   <FolderOpen className="h-3.5 w-3.5" />
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleManualValidate}
-                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
-                >
-                  Проверить
-                </button>
+                {viewMode === "edit" && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleManualValidate}
+                      className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
+                    >
+                      Проверить
+                    </button>
 
-                {loadedFile.format === "json" && (
-                  <button
-                    type="button"
-                    onClick={handleFormatJson}
-                    disabled={validation !== null && !validation.valid}
-                    title="Отформатировать JSON"
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900 disabled:opacity-40"
-                  >
-                    <Wand2 className="h-3.5 w-3.5" />
-                    Формат
-                  </button>
-                )}
+                    {loadedFile.format === "json" && (
+                      <button
+                        type="button"
+                        onClick={handleFormatJson}
+                        disabled={validation !== null && !validation.valid}
+                        title="Отформатировать JSON"
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900 disabled:opacity-40"
+                      >
+                        <Wand2 className="h-3.5 w-3.5" />
+                        Формат
+                      </button>
+                    )}
 
-                {isDirty && (
-                  <button
-                    type="button"
-                    onClick={handleReset}
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Сбросить
-                  </button>
+                    {isDirty && (
+                      <button
+                        type="button"
+                        onClick={handleReset}
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Сбросить
+                      </button>
+                    )}
+                  </>
                 )}
 
                 <button
@@ -526,6 +672,95 @@ export function ConfigEditorPanel({
                 </button>
               </div>
             </div>
+
+            {viewMode === "diff" && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-2.5 text-xs">
+                {snapshots.length === 0 ? (
+                  <span className="text-zinc-400">
+                    Для сравнения создайте хотя бы один снапшот на вкладке «Снапшоты».
+                  </span>
+                ) : (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-zinc-400">Снапшот:</span>
+                      <select
+                        value={selectedSnapshotId ?? ""}
+                        onChange={(e) =>
+                          setSelectedSnapshotId(
+                            e.target.value ? Number(e.target.value) : null
+                          )
+                        }
+                        className="max-w-sm rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                      >
+                        {snapshots.map((snap) => (
+                          <option key={snap.id} value={snap.id}>
+                            {snapshotOptionLabel(snap)}
+                          </option>
+                        ))}
+                      </select>
+
+                      {diffResult && (
+                        <div className="flex items-center gap-2 pl-1">
+                          {diffResult.hasChanges ? (
+                            <>
+                              <span className="font-mono-path rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] text-emerald-300">
+                                +{diffResult.addedCount}
+                              </span>
+                              <span className="font-mono-path rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[11px] text-red-300">
+                                -{diffResult.removedCount}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
+                              Без отличий
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex items-center rounded-md border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setOnlyChangedLines(false)}
+                          className={`rounded px-2 py-0.5 transition-colors ${
+                            !onlyChangedLines
+                              ? "bg-zinc-800 text-zinc-100"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          Весь файл
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOnlyChangedLines(true)}
+                          className={`rounded px-2 py-0.5 transition-colors ${
+                            onlyChangedLines
+                              ? "bg-zinc-800 text-zinc-100"
+                              : "text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          Только изменения
+                        </button>
+                      </div>
+
+                      {snapshotConfig?.found && diffResult?.hasChanges && (
+                        <button
+                          type="button"
+                          onClick={handleApplySnapshotVersion}
+                          title="Подставить содержимое из снапшота в редактор"
+                          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-indigo-500/50 hover:bg-indigo-500/15 hover:text-indigo-200"
+                        >
+                          <ArrowDownToLine className="h-3.5 w-3.5" />
+                          Подставить из снапшота
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
 
             {validation && !validation.valid && validation.errorMessage && (
               <div className="flex items-start gap-2 border-b border-red-500/25 bg-red-500/10 px-4 py-2 text-xs text-red-200">
@@ -556,45 +791,172 @@ export function ConfigEditorPanel({
               </div>
             )}
 
-            <div className="relative flex min-h-0 flex-1 overflow-hidden bg-zinc-950">
-              <div
-                ref={gutterRef}
-                aria-hidden="true"
-                className="font-mono-path w-12 shrink-0 overflow-hidden border-r border-zinc-800/80 bg-zinc-950 py-3 pr-2.5 text-right text-xs leading-5 text-zinc-600 select-none"
-              >
-                {Array.from({ length: lineCount }, (_, idx) => {
-                  const num = idx + 1;
-                  const isErrorLine =
-                    validation !== null && !validation.valid && validation.line === num;
-                  return (
-                    <div
-                      key={num}
-                      className={
-                        isErrorLine
-                          ? "rounded-xs bg-red-500/20 font-semibold text-red-400"
-                          : ""
-                      }
-                    >
-                      {num}
-                    </div>
-                  );
-                })}
-              </div>
+            {viewMode === "edit" ? (
+              <div className="relative flex min-h-0 flex-1 overflow-hidden bg-zinc-950">
+                <div
+                  ref={gutterRef}
+                  aria-hidden="true"
+                  className="font-mono-path w-12 shrink-0 overflow-hidden border-r border-zinc-800/80 bg-zinc-950 py-3 pr-2.5 text-right text-xs leading-5 text-zinc-600 select-none"
+                >
+                  {Array.from({ length: lineCount }, (_, idx) => {
+                    const num = idx + 1;
+                    const isErrorLine =
+                      validation !== null && !validation.valid && validation.line === num;
+                    const isChangedVsSnap =
+                      !isErrorLine &&
+                      diffResult !== null &&
+                      diffResult.changedNewLineNumbers.has(num);
+                    return (
+                      <div
+                        key={num}
+                        className={
+                          isErrorLine
+                            ? "rounded-xs bg-red-500/20 font-semibold text-red-400"
+                            : isChangedVsSnap
+                              ? "border-l-2 border-emerald-500/80 pl-1 text-emerald-400"
+                              : ""
+                        }
+                      >
+                        {num}
+                      </div>
+                    );
+                  })}
+                </div>
 
-              <textarea
-                ref={textareaRef}
-                value={draftContent}
-                onChange={(e) => {
-                  setDraftContent(e.target.value);
-                  setSaveNotice(null);
-                }}
-                onKeyDown={handleEditorKeyDown}
-                onScroll={handleEditorScroll}
-                spellCheck={false}
-                wrap="off"
-                className="font-mono-path h-full flex-1 resize-none overflow-auto bg-zinc-950 p-3 text-xs leading-5 text-zinc-100 focus:outline-none"
-              />
-            </div>
+                <textarea
+                  ref={textareaRef}
+                  value={draftContent}
+                  onChange={(e) => {
+                    setDraftContent(e.target.value);
+                    setSaveNotice(null);
+                  }}
+                  onKeyDown={handleEditorKeyDown}
+                  onScroll={handleEditorScroll}
+                  spellCheck={false}
+                  wrap="off"
+                  className="font-mono-path h-full flex-1 resize-none overflow-auto bg-zinc-950 p-3 text-xs leading-5 text-zinc-100 focus:outline-none"
+                />
+              </div>
+            ) : (
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-zinc-950">
+                {snapshots.length === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                    <GitCompareArrows className="h-6 w-6 text-zinc-600" />
+                    <p className="mt-2.5 text-xs text-zinc-400">
+                      Нет снапшотов для сравнения
+                    </p>
+                  </div>
+                ) : isLoadingSnapshotConfig ? (
+                  <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin text-indigo-400" />
+                    Чтение версии файла из снапшота...
+                  </div>
+                ) : (
+                  <>
+                    {snapshotConfig && !snapshotConfig.found && (
+                      <div className="border-b border-amber-500/25 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
+                        Этот файл отсутствовал в выбранном снапшоте — все текущие строки
+                        отображены как добавленные.
+                      </div>
+                    )}
+
+                    {diffResult && !diffResult.hasChanges ? (
+                      <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+                        <CheckCircle2 className="h-6 w-6 text-emerald-400" />
+                        <p className="mt-2.5 text-xs font-medium text-zinc-200">
+                          Текущий файл полностью совпадает с версией в выбранном снапшоте
+                        </p>
+                        <p className="mt-1 text-[11px] text-zinc-500">
+                          Выберите другой снапшот сверху или внесите правки в редакторе
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="font-mono-path flex-1 overflow-auto text-xs leading-5">
+                        <div className="sticky top-0 z-10 flex border-b border-zinc-800 bg-zinc-900/95 text-[10px] font-medium text-zinc-500 uppercase">
+                          <div className="w-12 shrink-0 border-r border-zinc-800/80 px-2 py-1 text-right">
+                            Снап.
+                          </div>
+                          <div className="w-12 shrink-0 border-r border-zinc-800/80 px-2 py-1 text-right">
+                            Тек.
+                          </div>
+                          <div className="w-6 shrink-0 px-1 py-1 text-center" />
+                          <div className="flex-1 px-2 py-1">
+                            Снапшот (−) / Текущий файл (+)
+                            {isDirty ? " · включая несохраненные правки" : ""}
+                          </div>
+                        </div>
+
+                        <div className="min-w-max">
+                          {displayedDiffRows.map((row, index) => {
+                            if (row.kind === "separator") {
+                              return (
+                                <div
+                                  key={`sep-${index}`}
+                                  className="border-y border-zinc-800/80 bg-zinc-900/60 px-4 py-1 text-[11px] text-zinc-500"
+                                >
+                                  Скрыто неизмененных строк: {row.hiddenCount}
+                                </div>
+                              );
+                            }
+
+                            const rowBg =
+                              row.kind === "added"
+                                ? "bg-emerald-500/12 text-emerald-100"
+                                : row.kind === "removed"
+                                  ? "bg-red-500/12 text-red-100"
+                                  : "text-zinc-400";
+
+                            const gutterBg =
+                              row.kind === "added"
+                                ? "bg-emerald-500/15 text-emerald-400"
+                                : row.kind === "removed"
+                                  ? "bg-red-500/15 text-red-400"
+                                  : "text-zinc-600";
+
+                            const sign =
+                              row.kind === "added"
+                                ? "+"
+                                : row.kind === "removed"
+                                  ? "-"
+                                  : " ";
+
+                            const signColor =
+                              row.kind === "added"
+                                ? "text-emerald-400"
+                                : row.kind === "removed"
+                                  ? "text-red-400"
+                                  : "text-zinc-700";
+
+                            return (
+                              <div key={`line-${index}`} className={`flex ${rowBg}`}>
+                                <div
+                                  className={`w-12 shrink-0 border-r border-zinc-800/60 px-2 text-right select-none ${gutterBg}`}
+                                >
+                                  {row.oldLineNumber ?? ""}
+                                </div>
+                                <div
+                                  className={`w-12 shrink-0 border-r border-zinc-800/60 px-2 text-right select-none ${gutterBg}`}
+                                >
+                                  {row.newLineNumber ?? ""}
+                                </div>
+                                <div
+                                  className={`w-6 shrink-0 text-center font-semibold select-none ${signColor}`}
+                                >
+                                  {sign}
+                                </div>
+                                <div className="flex-1 pr-4 whitespace-pre">
+                                  {row.text.length > 0 ? row.text : " "}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 bg-zinc-900/40 px-4 py-2 text-[11px] text-zinc-500">
               <div className="flex items-center gap-3">

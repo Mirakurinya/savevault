@@ -11,6 +11,7 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ConfigFileContent, ConfigFileInfo, ConfigValidationResult, GameWithPaths, SaveConfigResult,
+    SnapshotConfigFile,
 };
 
 const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -125,6 +126,55 @@ impl ConfigEditor {
             content,
             size_bytes: meta.len(),
             last_modified,
+        })
+    }
+
+    pub fn read_config_from_snapshot(
+        db: &Database,
+        game_id: i64,
+        snapshot_id: i64,
+        file_path: &str,
+    ) -> AppResult<SnapshotConfigFile> {
+        let game = db.get_game(game_id)?;
+        let target = ensure_file_belongs_to_game(&game, file_path)?;
+
+        let maybe_bytes = BackupEngine::read_file_bytes_from_snapshot(
+            db,
+            game_id,
+            snapshot_id,
+            &target,
+            MAX_CONFIG_FILE_BYTES,
+        )?;
+
+        let Some(raw_bytes) = maybe_bytes else {
+            return Ok(SnapshotConfigFile {
+                snapshot_id,
+                found: false,
+                content: None,
+                size_bytes: None,
+            });
+        };
+
+        if raw_bytes.contains(&0) {
+            return Err(AppError::Validation(
+                "Версия файла в снапшоте является бинарной и не может быть сравнена построчно"
+                    .to_string(),
+            ));
+        }
+
+        let size_bytes = raw_bytes.len() as u64;
+        let text = String::from_utf8(raw_bytes).map_err(|_| {
+            AppError::Validation(
+                "Версия файла в снапшоте не в кодировке UTF-8".to_string(),
+            )
+        })?;
+        let content = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+
+        Ok(SnapshotConfigFile {
+            snapshot_id,
+            found: true,
+            content: Some(content),
+            size_bytes: Some(size_bytes),
         })
     }
 
@@ -753,6 +803,21 @@ mod tests {
                     if let Some(snap) = res.backup_snapshot {
                         assert_eq!(snap.tag, "pre-config");
                         assert!(Path::new(&snap.archive_path).is_file());
+
+                        let from_snap = ConfigEditor::read_config_from_snapshot(
+                            &db,
+                            game_id,
+                            snap.id,
+                            &cfg_str,
+                        );
+                        assert!(from_snap.is_ok());
+                        if let Ok(snap_cfg) = from_snap {
+                            assert!(snap_cfg.found);
+                            assert_eq!(
+                                snap_cfg.content.as_deref(),
+                                Some(r#"{"quality":"medium"}"#)
+                            );
+                        }
                     }
                 }
                 assert_eq!(

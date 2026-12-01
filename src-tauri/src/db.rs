@@ -102,6 +102,7 @@ impl Database {
 
         Self::ensure_column_exists(&conn, "games", "max_auto_snapshots_override", "INTEGER")?;
         Self::ensure_column_exists(&conn, "games", "auto_cooldown_minutes_override", "INTEGER")?;
+        Self::ensure_column_exists(&conn, "snapshots", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
 
         Ok(())
     }
@@ -487,10 +488,10 @@ impl Database {
             .map_err(|err| AppError::Lock(err.to_string()))?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at
+            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at, pinned
              FROM snapshots
              WHERE game_id = ?1
-             ORDER BY created_at DESC, id DESC",
+             ORDER BY pinned DESC, created_at DESC, id DESC",
         )?;
 
         let snapshots = stmt
@@ -507,7 +508,7 @@ impl Database {
             .map_err(|err| AppError::Lock(err.to_string()))?;
 
         conn.query_row(
-            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at
+            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at, pinned
              FROM snapshots
              WHERE id = ?1",
             params![snapshot_id],
@@ -525,7 +526,7 @@ impl Database {
 
         let latest = conn
             .query_row(
-                "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at
+                "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at, pinned
                  FROM snapshots
                  WHERE game_id = ?1
                  ORDER BY created_at DESC, id DESC
@@ -545,8 +546,8 @@ impl Database {
             .map_err(|err| AppError::Lock(err.to_string()))?;
 
         conn.execute(
-            "INSERT INTO snapshots (game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO snapshots (game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at, pinned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
             params![
                 new_snapshot.game_id,
                 &new_snapshot.archive_path,
@@ -569,6 +570,7 @@ impl Database {
             file_count: new_snapshot.file_count,
             tag: new_snapshot.tag.clone(),
             note: new_snapshot.note.clone(),
+            pinned: false,
             created_at: new_snapshot.created_at,
         })
     }
@@ -600,8 +602,34 @@ impl Database {
         self.get_snapshot(snapshot_id)
     }
 
+    pub fn set_snapshot_pinned(&self, snapshot_id: i64, pinned: bool) -> AppResult<SnapshotRecord> {
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|err| AppError::Lock(err.to_string()))?;
+
+            let affected = conn.execute(
+                "UPDATE snapshots SET pinned = ?1 WHERE id = ?2",
+                params![if pinned { 1 } else { 0 }, snapshot_id],
+            )?;
+            if affected == 0 {
+                return Err(AppError::NotFound(format!(
+                    "Снапшот с ID {snapshot_id} не найден"
+                )));
+            }
+        }
+        self.get_snapshot(snapshot_id)
+    }
+
     pub fn delete_snapshot(&self, snapshot_id: i64) -> AppResult<SnapshotRecord> {
         let record = self.get_snapshot(snapshot_id)?;
+        if record.pinned {
+            return Err(AppError::Validation(
+                "Закрепленный снапшот защищен от удаления. Сначала снимите закрепление."
+                    .to_string(),
+            ));
+        }
         let conn = self
             .conn
             .lock()
@@ -978,9 +1006,9 @@ impl Database {
             .map_err(|err| AppError::Lock(err.to_string()))?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at
+            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at, pinned
              FROM snapshots
-             WHERE game_id = ?1 AND tag = 'auto'
+             WHERE game_id = ?1 AND tag = 'auto' AND pinned = 0
              ORDER BY created_at DESC, id DESC
              LIMIT -1 OFFSET ?2",
         )?;
@@ -1005,6 +1033,7 @@ impl Database {
     fn map_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRecord> {
         let size_bytes: i64 = row.get(4)?;
         let file_count: i64 = row.get(5)?;
+        let pinned_flag: i64 = row.get(9)?;
         Ok(SnapshotRecord {
             id: row.get(0)?,
             game_id: row.get(1)?,
@@ -1014,6 +1043,7 @@ impl Database {
             file_count: u64::try_from(file_count).unwrap_or(0),
             tag: row.get(6)?,
             note: row.get(7)?,
+            pinned: pinned_flag != 0,
             created_at: row.get(8)?,
         })
     }

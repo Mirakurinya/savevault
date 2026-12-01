@@ -25,8 +25,8 @@ use crate::manifest::ManifestCache;
 use crate::models::{
     AddCustomGameRequest, AppSettings, ConfigFileContent, ConfigFileInfo, ConfigValidationResult,
     CreateSnapshotResult, DiscoveredGame, GameChangeStatus, GameWithPaths, ImportGameRequest,
-    ManifestStatus, RestoreSnapshotResult, SaveConfigResult, ScanResult, SnapshotRecord,
-    StorageInfo, WatcherStatus,
+    ManifestStatus, RestoreSnapshotResult, SaveConfigResult, ScanResult, SnapshotConfigFile,
+    SnapshotRecord, StorageInfo, WatcherStatus,
 };
 use crate::watcher::SaveWatcher;
 
@@ -331,6 +331,15 @@ fn update_snapshot_metadata(
 }
 
 #[tauri::command]
+fn toggle_snapshot_pinned(
+    state: State<'_, AppState>,
+    snapshot_id: i64,
+    pinned: bool,
+) -> AppResult<SnapshotRecord> {
+    state.db.set_snapshot_pinned(snapshot_id, pinned)
+}
+
+#[tauri::command]
 async fn list_game_configs(
     state: State<'_, AppState>,
     game_id: i64,
@@ -351,6 +360,21 @@ async fn read_config_file(
     tokio::task::spawn_blocking(move || ConfigEditor::read_config_file(&db, game_id, &file_path))
         .await
         .map_err(|err| AppError::Other(err.to_string()))?
+}
+
+#[tauri::command]
+async fn read_config_from_snapshot(
+    state: State<'_, AppState>,
+    game_id: i64,
+    snapshot_id: i64,
+    file_path: String,
+) -> AppResult<SnapshotConfigFile> {
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        ConfigEditor::read_config_from_snapshot(&db, game_id, snapshot_id, &file_path)
+    })
+    .await
+    .map_err(|err| AppError::Other(err.to_string()))?
 }
 
 #[tauri::command]
@@ -517,8 +541,10 @@ pub fn run() {
             restore_snapshot,
             delete_snapshot,
             update_snapshot_metadata,
+            toggle_snapshot_pinned,
             list_game_configs,
             read_config_file,
+            read_config_from_snapshot,
             validate_config_content,
             save_config_file,
             open_path_in_explorer,

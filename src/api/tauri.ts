@@ -18,6 +18,7 @@ import type {
   SaveConfigResult,
   ScanProgress,
   ScanResult,
+  SnapshotConfigFile,
   SnapshotRecord,
   StorageInfo,
   WatcherStatus,
@@ -172,6 +173,16 @@ export async function updateSnapshotMetadata(
   });
 }
 
+export async function toggleSnapshotPinned(
+  snapshotId: number,
+  pinned: boolean
+): Promise<SnapshotRecord> {
+  return invoke<SnapshotRecord>("toggle_snapshot_pinned", {
+    snapshotId,
+    pinned,
+  });
+}
+
 export async function listGameConfigs(gameId: number): Promise<ConfigFileInfo[]> {
   return invoke<ConfigFileInfo[]>("list_game_configs", { gameId });
 }
@@ -181,6 +192,18 @@ export async function readConfigFile(
   filePath: string
 ): Promise<ConfigFileContent> {
   return invoke<ConfigFileContent>("read_config_file", { gameId, filePath });
+}
+
+export async function readConfigFromSnapshot(
+  gameId: number,
+  snapshotId: number,
+  filePath: string
+): Promise<SnapshotConfigFile> {
+  return invoke<SnapshotConfigFile>("read_config_from_snapshot", {
+    gameId,
+    snapshotId,
+    filePath,
+  });
 }
 
 export async function validateConfigContent(

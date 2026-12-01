@@ -334,6 +334,83 @@ impl BackupEngine {
         }
         total
     }
+
+    pub fn read_file_bytes_from_snapshot(
+        db: &Database,
+        game_id: i64,
+        snapshot_id: i64,
+        target_file_path: &Path,
+        max_bytes: u64,
+    ) -> AppResult<Option<Vec<u8>>> {
+        let snapshot = db.get_snapshot(snapshot_id)?;
+        if snapshot.game_id != game_id {
+            return Err(AppError::Validation(
+                "Выбранный снапшот не принадлежит этой игре".to_string(),
+            ));
+        }
+
+        let archive_path = PathBuf::from(&snapshot.archive_path);
+        if !archive_path.is_file() {
+            return Err(AppError::NotFound(format!(
+                "Файл архива снапшота не найден: {}",
+                snapshot.archive_path
+            )));
+        }
+
+        let manifest = read_and_validate_manifest(&archive_path)?;
+        let target_key = normalize_compare_path(target_file_path);
+
+        let mut matched_archive_entry: Option<(String, u64)> = None;
+        'outer: for entry in &manifest.entries {
+            let root = Path::new(&entry.original_path);
+            for file_meta in &entry.files {
+                let candidate = if entry.path_type == "file" {
+                    root.to_path_buf()
+                } else {
+                    let Ok(safe_rel) = validate_safe_relative_path(&file_meta.relative_path) else {
+                        continue;
+                    };
+                    root.join(safe_rel)
+                };
+
+                if normalize_compare_path(&candidate) == target_key {
+                    matched_archive_entry =
+                        Some((file_meta.archive_path.clone(), file_meta.size_bytes));
+                    break 'outer;
+                }
+            }
+        }
+
+        let Some((entry_name, declared_size)) = matched_archive_entry else {
+            return Ok(None);
+        };
+
+        if declared_size > max_bytes {
+            return Err(AppError::Validation(
+                "Версия файла в снапшоте превышает лимит размера для сравнения".to_string(),
+            ));
+        }
+
+        let file = File::open(&archive_path)?;
+        let mut archive = ZipArchive::new(file)?;
+        let mut zip_entry = archive.by_name(&entry_name)?;
+        if zip_entry.size() > max_bytes {
+            return Err(AppError::Validation(
+                "Версия файла в снапшоте превышает лимит размера для сравнения".to_string(),
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(zip_entry.size() as usize);
+        zip_entry.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+}
+
+fn normalize_compare_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = raw.trim().strip_prefix("\\\\?\\").unwrap_or(raw.trim());
+    stripped.trim_end_matches('\\').to_lowercase()
 }
 
 fn write_state_snapshot(
@@ -1190,6 +1267,18 @@ mod tests {
                     let auto_count = snaps.iter().filter(|s| s.tag == "auto").count();
                     assert_eq!(manual_count, 1);
                     assert_eq!(auto_count, 2);
+
+                    if let Some(auto_snap) = snaps.iter().find(|s| s.tag == "auto") {
+                        assert!(db.set_snapshot_pinned(auto_snap.id, true).is_ok());
+                        assert!(BackupEngine::delete_snapshot(&db, &backups_dir, auto_snap.id).is_err());
+
+                        let pruned_after_pin =
+                            BackupEngine::prune_auto_snapshots(&db, &backups_dir, game_id, 1);
+                        assert_eq!(pruned_after_pin.ok(), Some(0));
+
+                        assert!(db.set_snapshot_pinned(auto_snap.id, false).is_ok());
+                        assert!(BackupEngine::delete_snapshot(&db, &backups_dir, auto_snap.id).is_ok());
+                    }
                 }
             }
         }

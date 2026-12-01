@@ -105,6 +105,7 @@ export interface SnapshotRecord {
   fileCount: number;
   tag: string;
   note: string;
+  pinned: boolean;
   createdAt: number;
 }
 
@@ -161,6 +162,13 @@ export interface ConfigFileContent {
   content: string;
   sizeBytes: number;
   lastModified: number | null;
+}
+
+export interface SnapshotConfigFile {
+  snapshotId: number;
+  found: boolean;
+  content: string | null;
+  sizeBytes: number | null;
 }
 
 export interface ConfigValidationResult {

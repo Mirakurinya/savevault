@@ -42,6 +42,7 @@ pub struct SnapshotRecord {
     pub file_count: u64,
     pub tag: String,
     pub note: String,
+    pub pinned: bool,
     pub created_at: i64,
 }
 
@@ -112,6 +113,15 @@ pub struct ConfigFileContent {
     pub content: String,
     pub size_bytes: u64,
     pub last_modified: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotConfigFile {
+    pub snapshot_id: i64,
+    pub found: bool,
+    pub content: Option<String>,
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
