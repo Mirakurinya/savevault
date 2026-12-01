@@ -1,6 +1,6 @@
 [package]
 name = "savevault"
-version = "0.1.0"
+version = "1.0.0"
 description = "Windows game save and config manager"
 edition = "2021"
 
