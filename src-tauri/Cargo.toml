@@ -1,0 +1,33 @@
+[package]
+name = "savevault"
+version = "0.1.0"
+description = "Windows game save and config manager"
+edition = "2021"
+
+[lib]
+name = "savevault_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+notify = "6"
+walkdir = "2"
+winreg = "0.52"
+thiserror = "2"
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip"] }
+chrono = { version = "0.4", features = ["serde"] }
+glob = "0.3"
+toml = "0.8"
+roxmltree = "0.20"
