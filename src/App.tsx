@@ -7,6 +7,7 @@ import {
   deleteTrackedGame,
   extractErrorMessage,
   getManifestStatus,
+  getSettings,
   getTrackedGames,
   getWatcherStatus,
   importGames,
@@ -14,12 +15,15 @@ import {
   onScanProgress,
   removeGamePath,
   scanPc,
+  setGameBackupPolicy,
   toggleAutoBackup,
 } from "./api/tauri";
 import { MainLayout } from "./components/MainLayout";
 import { ScanView } from "./components/ScanView";
+import { SettingsModal } from "./components/SettingsModal";
 import type {
   AddCustomGameRequest,
+  AppSettings,
   GameWithPaths,
   ImportGameRequest,
   ManifestStatus,
@@ -31,6 +35,14 @@ import { formatBytes } from "./utils/format";
 
 type ActiveScreen = "scan" | "main";
 
+const DEFAULT_SETTINGS: AppSettings = {
+  maxAutoSnapshots: 10,
+  autoBackupCooldownMinutes: 5,
+  minimizeToTray: true,
+  launchOnStartup: false,
+  startMinimized: true,
+};
+
 export function App() {
   const [isInitializing, setIsInitializing] = useState(true);
   const [screen, setScreen] = useState<ActiveScreen>("scan");
@@ -38,6 +50,8 @@ export function App() {
   const [selectedGameId, setSelectedGameId] = useState<number | null>(null);
   const [manifestStatus, setManifestStatus] = useState<ManifestStatus | null>(null);
   const [watcherStatus, setWatcherStatus] = useState<WatcherStatus | null>(null);
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
@@ -51,10 +65,11 @@ export function App() {
 
     const bootstrap = async () => {
       try {
-        const [games, status, watcher] = await Promise.all([
+        const [games, status, watcher, settings] = await Promise.all([
           getTrackedGames(),
           getManifestStatus(),
           getWatcherStatus(),
+          getSettings(),
         ]);
         if (!active) {
           return;
@@ -62,6 +77,7 @@ export function App() {
         setTrackedGames(games);
         setManifestStatus(status);
         setWatcherStatus(watcher);
+        setAppSettings(settings);
         if (games.length > 0) {
           setSelectedGameId(games[0].id);
           setScreen("main");
@@ -253,6 +269,25 @@ export function App() {
     []
   );
 
+  const handleUpdateGamePolicy = useCallback(
+    async (
+      gameId: number,
+      maxAutoSnapshotsOverride: number | null,
+      autoCooldownMinutesOverride: number | null
+    ) => {
+      setErrorMessage(null);
+      const updated = await setGameBackupPolicy(
+        gameId,
+        maxAutoSnapshotsOverride,
+        autoCooldownMinutesOverride
+      );
+      setTrackedGames((prev) =>
+        prev.map((g) => (g.id === gameId ? updated : g))
+      );
+    },
+    []
+  );
+
   const handleDeleteGame = useCallback(async (gameId: number) => {
     setErrorMessage(null);
     try {
@@ -282,6 +317,7 @@ export function App() {
       ]);
       setTrackedGames(updated);
       setWatcherStatus(status);
+      setSnapshotRefreshTrigger((prev) => prev + 1);
     } catch (err) {
       setErrorMessage(extractErrorMessage(err));
     }
@@ -341,6 +377,7 @@ export function App() {
             isImporting={isImporting}
             onStartScan={handleStartScan}
             onImportSelected={handleImportSelected}
+            onOpenSettings={() => setIsSettingsOpen(true)}
             onBackToLibrary={() => setScreen("main")}
             onError={setErrorMessage}
           />
@@ -349,19 +386,30 @@ export function App() {
             games={trackedGames}
             selectedGameId={selectedGameId}
             watcherStatus={watcherStatus}
+            appSettings={appSettings}
             snapshotRefreshTrigger={snapshotRefreshTrigger}
             onSelectGame={setSelectedGameId}
             onToggleAutoBackup={handleToggleAutoBackup}
+            onUpdateGamePolicy={handleUpdateGamePolicy}
             onDeleteGame={handleDeleteGame}
             onAddCustomGame={handleAddCustomGame}
             onAddGamePath={handleAddGamePath}
             onRemoveGamePath={handleRemoveGamePath}
             onRefreshGames={handleRefreshGames}
+            onOpenSettings={() => setIsSettingsOpen(true)}
             onOpenScanner={() => setScreen("scan")}
             onError={setErrorMessage}
           />
         )}
       </div>
+
+      <SettingsModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        onSettingsUpdated={setAppSettings}
+        onPrunedSnapshots={handleRefreshGames}
+        onError={setErrorMessage}
+      />
     </div>
   );
 }

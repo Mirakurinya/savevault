@@ -1,3 +1,4 @@
+mod autostart;
 mod backup;
 mod config_editor;
 mod db;
@@ -12,7 +13,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use crate::backup::BackupEngine;
 use crate::config_editor::ConfigEditor;
@@ -20,10 +23,10 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::manifest::ManifestCache;
 use crate::models::{
-    AddCustomGameRequest, ConfigFileContent, ConfigFileInfo, ConfigValidationResult,
+    AddCustomGameRequest, AppSettings, ConfigFileContent, ConfigFileInfo, ConfigValidationResult,
     CreateSnapshotResult, DiscoveredGame, GameChangeStatus, GameWithPaths, ImportGameRequest,
     ManifestStatus, RestoreSnapshotResult, SaveConfigResult, ScanResult, SnapshotRecord,
-    WatcherStatus,
+    StorageInfo, WatcherStatus,
 };
 use crate::watcher::SaveWatcher;
 
@@ -171,6 +174,73 @@ fn toggle_auto_backup(
 ) -> AppResult<WatcherStatus> {
     state.db.set_auto_backup(game_id, enabled)?;
     state.watcher.sync_watches()
+}
+
+#[tauri::command]
+fn set_game_backup_policy(
+    state: State<'_, AppState>,
+    game_id: i64,
+    max_auto_snapshots_override: Option<u32>,
+    auto_cooldown_minutes_override: Option<u32>,
+) -> AppResult<GameWithPaths> {
+    state.db.set_game_backup_policy(
+        game_id,
+        max_auto_snapshots_override,
+        auto_cooldown_minutes_override,
+    )
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
+    let mut settings = state.db.get_settings()?;
+    settings.launch_on_startup = autostart::is_autostart_enabled();
+    Ok(settings)
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> AppResult<AppSettings> {
+    autostart::set_autostart(settings.launch_on_startup, settings.start_minimized)?;
+    state.db.save_settings(&settings)
+}
+
+#[tauri::command]
+async fn prune_all_auto_snapshots(state: State<'_, AppState>) -> AppResult<usize> {
+    let db = Arc::clone(&state.db);
+    let backups_dir = state.backups_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let settings = db.get_settings()?;
+        let games = db.list_games()?;
+        let mut total_removed = 0usize;
+        for game in games {
+            let limit = game
+                .max_auto_snapshots_override
+                .unwrap_or(settings.max_auto_snapshots);
+            if limit > 0 {
+                total_removed +=
+                    BackupEngine::prune_auto_snapshots(&db, &backups_dir, game.id, limit)?;
+            }
+        }
+        Ok(total_removed)
+    })
+    .await
+    .map_err(|err| AppError::Other(err.to_string()))?
+}
+
+#[tauri::command]
+async fn get_storage_info(state: State<'_, AppState>) -> AppResult<StorageInfo> {
+    let db = Arc::clone(&state.db);
+    let backups_dir = state.backups_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let total_backups_bytes = BackupEngine::calculate_backups_size(&backups_dir);
+        let total_snapshots_count = db.get_total_snapshots_count()?;
+        Ok(StorageInfo {
+            backups_dir: backups_dir.to_string_lossy().to_string(),
+            total_backups_bytes,
+            total_snapshots_count,
+        })
+    })
+    .await
+    .map_err(|err| AppError::Other(err.to_string()))?
 }
 
 #[tauri::command]
@@ -324,6 +394,56 @@ fn open_path_in_explorer(path: String) -> AppResult<()> {
     Ok(())
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn hide_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Открыть SaveVault", true, None::<&str>)?;
+    let hide_item = MenuItem::with_id(app, "hide", "Свернуть в трей", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &hide_item, &separator, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("savevault-tray")
+        .menu(&menu)
+        .tooltip("SaveVault")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+            "show" => show_main_window(app_handle),
+            "hide" => hide_main_window(app_handle),
+            "quit" => app_handle.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _ = builder.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let result = tauri::Builder::default()
@@ -349,7 +469,29 @@ pub fn run() {
                 backups_dir,
                 watcher,
             });
+
+            setup_system_tray(app)?;
+
+            let launched_minimized = std::env::args().any(|arg| arg == "--minimized");
+            if launched_minimized {
+                hide_main_window(app.handle());
+            }
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.app_handle().state::<AppState>();
+                let minimize_to_tray = state
+                    .db
+                    .get_settings()
+                    .map(|s| s.minimize_to_tray)
+                    .unwrap_or(true);
+                if minimize_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             scan_pc,
@@ -361,6 +503,11 @@ pub fn run() {
             get_tracked_games,
             delete_tracked_game,
             toggle_auto_backup,
+            set_game_backup_policy,
+            get_settings,
+            save_settings,
+            prune_all_auto_snapshots,
+            get_storage_info,
             get_watcher_status,
             sync_watcher,
             get_manifest_status,

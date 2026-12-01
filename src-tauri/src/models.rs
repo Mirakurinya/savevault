@@ -21,6 +21,8 @@ pub struct GameWithPaths {
     pub steam_appid: Option<u64>,
     pub source: String,
     pub auto_backup: bool,
+    pub max_auto_snapshots_override: Option<u32>,
+    pub auto_cooldown_minutes_override: Option<u32>,
     pub total_size_bytes: u64,
     pub last_modified: Option<i64>,
     pub created_at: i64,
@@ -145,6 +147,36 @@ pub struct AddCustomGameRequest {
     pub name: String,
     pub paths: Vec<CustomPathInput>,
     pub auto_backup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub max_auto_snapshots: u32,
+    pub auto_backup_cooldown_minutes: u32,
+    pub minimize_to_tray: bool,
+    pub launch_on_startup: bool,
+    pub start_minimized: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            max_auto_snapshots: 10,
+            auto_backup_cooldown_minutes: 5,
+            minimize_to_tray: true,
+            launch_on_startup: false,
+            start_minimized: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageInfo {
+    pub backups_dir: String,
+    pub total_backups_bytes: u64,
+    pub total_snapshots_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

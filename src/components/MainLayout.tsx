@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   Archive,
@@ -12,7 +12,9 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react";
@@ -24,6 +26,7 @@ import {
 } from "../api/tauri";
 import type {
   AddCustomGameRequest,
+  AppSettings,
   GameWithPaths,
   WatcherStatus,
 } from "../types";
@@ -42,9 +45,15 @@ interface MainLayoutProps {
   games: GameWithPaths[];
   selectedGameId: number | null;
   watcherStatus: WatcherStatus | null;
+  appSettings: AppSettings;
   snapshotRefreshTrigger: number;
   onSelectGame: (gameId: number) => void;
   onToggleAutoBackup: (gameId: number, enabled: boolean) => Promise<void>;
+  onUpdateGamePolicy: (
+    gameId: number,
+    maxAutoSnapshotsOverride: number | null,
+    autoCooldownMinutesOverride: number | null
+  ) => Promise<void>;
   onDeleteGame: (gameId: number) => Promise<void>;
   onAddCustomGame: (
     request: AddCustomGameRequest,
@@ -53,6 +62,7 @@ interface MainLayoutProps {
   onAddGamePath: (gameId: number, path: string, category: string) => Promise<void>;
   onRemoveGamePath: (gameId: number, pathId: number) => Promise<void>;
   onRefreshGames: () => Promise<void>;
+  onOpenSettings: () => void;
   onOpenScanner: () => void;
   onError: (message: string) => void;
 }
@@ -63,14 +73,17 @@ export function MainLayout({
   games,
   selectedGameId,
   watcherStatus,
+  appSettings,
   snapshotRefreshTrigger,
   onSelectGame,
   onToggleAutoBackup,
+  onUpdateGamePolicy,
   onDeleteGame,
   onAddCustomGame,
   onAddGamePath,
   onRemoveGamePath,
   onRefreshGames,
+  onOpenSettings,
   onOpenScanner,
   onError,
 }: MainLayoutProps) {
@@ -78,6 +91,11 @@ export function MainLayout({
   const [activeTab, setActiveTab] = useState<DetailTab>("snapshots");
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [isAddGameOpen, setIsAddGameOpen] = useState(false);
+
+  const [showPolicyBar, setShowPolicyBar] = useState(false);
+  const [policyMaxInput, setPolicyMaxInput] = useState("");
+  const [policyCooldownInput, setPolicyCooldownInput] = useState("");
+  const [isSavingPolicy, setIsSavingPolicy] = useState(false);
 
   const [showAddPathBar, setShowAddPathBar] = useState(false);
   const [newPathValue, setNewPathValue] = useState("");
@@ -101,6 +119,63 @@ export function MainLayout({
     () => games.find((g) => g.id === selectedGameId) ?? games[0] ?? null,
     [games, selectedGameId]
   );
+
+  useEffect(() => {
+    if (!selectedGame) {
+      return;
+    }
+    setPolicyMaxInput(
+      selectedGame.maxAutoSnapshotsOverride !== null
+        ? String(selectedGame.maxAutoSnapshotsOverride)
+        : ""
+    );
+    setPolicyCooldownInput(
+      selectedGame.autoCooldownMinutesOverride !== null
+        ? String(selectedGame.autoCooldownMinutesOverride)
+        : ""
+    );
+  }, [selectedGame]);
+
+  const handleSaveGamePolicy = async () => {
+    if (!selectedGame) {
+      return;
+    }
+    const maxVal =
+      policyMaxInput.trim() === ""
+        ? null
+        : Math.max(0, Math.min(1000, Math.floor(Number(policyMaxInput) || 0)));
+    const cooldownVal =
+      policyCooldownInput.trim() === ""
+        ? null
+        : Math.max(0, Math.min(1440, Math.floor(Number(policyCooldownInput) || 0)));
+
+    setIsSavingPolicy(true);
+    try {
+      await onUpdateGamePolicy(selectedGame.id, maxVal, cooldownVal);
+      setShowPolicyBar(false);
+    } catch (err) {
+      onError(extractErrorMessage(err));
+    } finally {
+      setIsSavingPolicy(false);
+    }
+  };
+
+  const handleResetGamePolicy = async () => {
+    if (!selectedGame) {
+      return;
+    }
+    setIsSavingPolicy(true);
+    try {
+      await onUpdateGamePolicy(selectedGame.id, null, null);
+      setPolicyMaxInput("");
+      setPolicyCooldownInput("");
+      setShowPolicyBar(false);
+    } catch (err) {
+      onError(extractErrorMessage(err));
+    } finally {
+      setIsSavingPolicy(false);
+    }
+  };
 
   const handleOpenPath = async (path: string) => {
     try {
@@ -161,9 +236,19 @@ export function MainLayout({
               SaveVault
             </span>
           </div>
-          <span className="rounded bg-zinc-900 px-1.5 py-0.5 text-[11px] font-medium text-zinc-400">
-            {games.length}
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span className="rounded bg-zinc-900 px-1.5 py-0.5 text-[11px] font-medium text-zinc-400">
+              {games.length}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              title="Настройки приложения"
+              className="rounded-md p-1.5 text-zinc-400 transition-colors hover:bg-zinc-900 hover:text-zinc-100"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="border-b border-zinc-800/80 p-3">
@@ -196,6 +281,7 @@ export function MainLayout({
                       setConfirmDeleteId(null);
                       setConfirmRemovePathId(null);
                       setShowAddPathBar(false);
+                      setShowPolicyBar(false);
                       onSelectGame(game.id);
                     }}
                     className={`w-full rounded-md px-3 py-2.5 text-left transition-colors ${
@@ -311,7 +397,7 @@ export function MainLayout({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2">
                   <label className="flex cursor-pointer items-center gap-2.5 rounded-md border border-zinc-800 bg-zinc-900/70 px-3 py-1.5 text-xs text-zinc-300 select-none">
                     <span>Автобэкап</span>
                     <button
@@ -332,6 +418,20 @@ export function MainLayout({
                       />
                     </button>
                   </label>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowPolicyBar((prev) => !prev)}
+                    title="Лимит автобэкапов и кулдаун для этой игры"
+                    className={`rounded-md border p-1.5 transition-colors ${
+                      selectedGame.maxAutoSnapshotsOverride !== null ||
+                      selectedGame.autoCooldownMinutesOverride !== null
+                        ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
+                        : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    }`}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                  </button>
 
                   {confirmDeleteId === selectedGame.id ? (
                     <div className="flex items-center gap-1.5 rounded-md border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-xs">
@@ -367,6 +467,66 @@ export function MainLayout({
                   )}
                 </div>
               </div>
+
+              {showPolicyBar && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/60 px-3.5 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <div className="flex items-center gap-2">
+                      <span className="text-zinc-400">Лимит авто (шт.):</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000}
+                        value={policyMaxInput}
+                        onChange={(e) => setPolicyMaxInput(e.target.value)}
+                        placeholder={`Общий (${
+                          appSettings.maxAutoSnapshots === 0
+                            ? "без лимита"
+                            : appSettings.maxAutoSnapshots
+                        })`}
+                        className="font-mono-path w-32 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-zinc-400">Кулдаун (мин.):</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1440}
+                        value={policyCooldownInput}
+                        onChange={(e) => setPolicyCooldownInput(e.target.value)}
+                        placeholder={`Общий (${appSettings.autoBackupCooldownMinutes} мин)`}
+                        className="font-mono-path w-32 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-100 placeholder-zinc-500 focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleSaveGamePolicy}
+                      disabled={isSavingPolicy}
+                      className="rounded-md bg-indigo-500 px-3 py-1 font-medium text-white hover:bg-indigo-400 disabled:opacity-50"
+                    >
+                      Применить
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetGamePolicy}
+                      disabled={isSavingPolicy}
+                      className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-zinc-300 hover:bg-zinc-800"
+                    >
+                      Сбросить
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowPolicyBar(false)}
+                      className="rounded p-1 text-zinc-500 hover:text-zinc-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="mt-4 flex items-center gap-1">
                 {(

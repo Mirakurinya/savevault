@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 
@@ -304,13 +305,19 @@ fn handle_fs_event(shared: &Arc<Mutex<WatcherShared>>, event: &Event) {
                 continue;
             }
         }
-        guard.pending.insert(
-            game_id,
-            PendingBackup {
+        guard
+            .pending
+            .entry(game_id)
+            .and_modify(|existing| {
+                if deadline > existing.deadline {
+                    existing.deadline = deadline;
+                }
+                existing.retries = 0;
+            })
+            .or_insert(PendingBackup {
                 deadline,
                 retries: 0,
-            },
-        );
+            });
     }
 }
 
@@ -371,6 +378,34 @@ fn run_debounce_worker(
                 continue;
             }
 
+            let settings = db.get_settings().unwrap_or_default();
+            let cooldown_minutes = game
+                .auto_cooldown_minutes_override
+                .unwrap_or(settings.auto_backup_cooldown_minutes);
+            let max_auto_snapshots = game
+                .max_auto_snapshots_override
+                .unwrap_or(settings.max_auto_snapshots);
+
+            if cooldown_minutes > 0 {
+                let cooldown_secs = i64::from(cooldown_minutes) * 60;
+                if let Ok(Some(last_auto_ts)) = db.get_latest_auto_snapshot_time(game_id) {
+                    let elapsed = Utc::now().timestamp() - last_auto_ts;
+                    if elapsed >= 0 && elapsed < cooldown_secs {
+                        let remaining = u64::try_from(cooldown_secs - elapsed).unwrap_or(1).max(1);
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.pending.insert(
+                                game_id,
+                                PendingBackup {
+                                    deadline: Instant::now() + Duration::from_secs(remaining),
+                                    retries,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                }
+            }
+
             let game_name = if game.name.is_empty() {
                 fallback_name
             } else {
@@ -390,6 +425,12 @@ fn run_debounce_worker(
                         guard.status.last_error = None;
                     }
                     if result.created {
+                        let _ = BackupEngine::prune_auto_snapshots(
+                            &db,
+                            &backups_dir,
+                            game_id,
+                            max_auto_snapshots,
+                        );
                         let _ = app.emit(
                             "auto-backup-created",
                             AutoBackupEvent {

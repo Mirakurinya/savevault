@@ -15,6 +15,8 @@ export interface GameWithPaths {
   steamAppid: number | null;
   source: string;
   autoBackup: boolean;
+  maxAutoSnapshotsOverride: number | null;
+  autoCooldownMinutesOverride: number | null;
   totalSizeBytes: number;
   lastModified: number | null;
   createdAt: number;
@@ -186,4 +188,18 @@ export interface AddCustomGameRequest {
   name: string;
   paths: CustomPathInput[];
   autoBackup: boolean;
+}
+
+export interface AppSettings {
+  maxAutoSnapshots: number;
+  autoBackupCooldownMinutes: number;
+  minimizeToTray: boolean;
+  launchOnStartup: boolean;
+  startMinimized: boolean;
+}
+
+export interface StorageInfo {
+  backupsDir: string;
+  totalBackupsBytes: number;
+  totalSnapshotsCount: number;
 }

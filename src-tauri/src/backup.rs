@@ -295,6 +295,45 @@ impl BackupEngine {
         }
         Ok(())
     }
+
+    pub fn prune_auto_snapshots(
+        db: &Database,
+        backups_dir: &Path,
+        game_id: i64,
+        keep_limit: u32,
+    ) -> AppResult<usize> {
+        if keep_limit == 0 {
+            return Ok(0);
+        }
+        let excess = db.list_excess_auto_snapshots(game_id, keep_limit)?;
+        let mut removed = 0usize;
+        for snap in excess {
+            if Self::delete_snapshot(db, backups_dir, snap.id).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn calculate_backups_size(backups_dir: &Path) -> u64 {
+        if !backups_dir.is_dir() {
+            return 0;
+        }
+        let mut total = 0u64;
+        for entry in WalkDir::new(backups_dir)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry.file_type().is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        total
+    }
 }
 
 fn write_state_snapshot(
@@ -1083,6 +1122,74 @@ mod tests {
                             assert!(save_dir.join("extra_v2.sav").exists());
                         }
                     }
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prunes_only_excess_auto_snapshots_preserving_manual() {
+        let root = make_temp_root("snap_prune");
+        let save_dir = root.join("saves");
+        let backups_dir = root.join("backups");
+        let db_path = root.join("test.db");
+
+        assert!(fs::create_dir_all(&save_dir).is_ok());
+        assert!(fs::create_dir_all(&backups_dir).is_ok());
+        assert!(fs::write(save_dir.join("slot.sav"), b"v0").is_ok());
+
+        let db_res = Database::open(&db_path);
+        assert!(db_res.is_ok());
+        if let Ok(db) = db_res {
+            let imported = db.import_games(&[ImportGameRequest {
+                name: "Prune Game".to_string(),
+                steam_appid: None,
+                source: "manual".to_string(),
+                total_size_bytes: 2,
+                last_modified: None,
+                paths: vec![ImportPathRequest {
+                    path: save_dir.to_string_lossy().to_string(),
+                    path_type: "directory".to_string(),
+                    category: "save".to_string(),
+                    size_bytes: 2,
+                    last_modified: None,
+                }],
+            }]);
+            assert!(imported.is_ok());
+            if let Ok(games) = imported {
+                let game_id = games[0].id;
+                assert!(
+                    BackupEngine::create_snapshot(&db, &backups_dir, game_id, "manual", "keep", true)
+                        .is_ok()
+                );
+
+                for idx in 1..=4 {
+                    let payload = format!("auto-v{idx}");
+                    assert!(fs::write(save_dir.join("slot.sav"), payload.as_bytes()).is_ok());
+                    assert!(BackupEngine::create_snapshot(
+                        &db,
+                        &backups_dir,
+                        game_id,
+                        "auto",
+                        &payload,
+                        true
+                    )
+                    .is_ok());
+                }
+
+                let pruned = BackupEngine::prune_auto_snapshots(&db, &backups_dir, game_id, 2);
+                assert_eq!(pruned.ok(), Some(2));
+
+                let remaining = db.list_snapshots(game_id);
+                assert!(remaining.is_ok());
+                if let Ok(snaps) = remaining {
+                    assert_eq!(snaps.len(), 3);
+                    let manual_count = snaps.iter().filter(|s| s.tag == "manual").count();
+                    let auto_count = snaps.iter().filter(|s| s.tag == "auto").count();
+                    assert_eq!(manual_count, 1);
+                    assert_eq!(auto_count, 2);
                 }
             }
         }

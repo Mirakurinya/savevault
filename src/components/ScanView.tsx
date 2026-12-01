@@ -13,6 +13,7 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  Settings,
   Sparkles,
   X,
 } from "lucide-react";
@@ -47,6 +48,7 @@ interface ScanViewProps {
   isImporting: boolean;
   onStartScan: (refreshManifest: boolean) => Promise<void>;
   onImportSelected: (games: ImportGameRequest[]) => Promise<void>;
+  onOpenSettings: () => void;
   onBackToLibrary: () => void;
   onError: (message: string) => void;
 }
@@ -62,6 +64,7 @@ export function ScanView({
   isImporting,
   onStartScan,
   onImportSelected,
+  onOpenSettings,
   onBackToLibrary,
   onError,
 }: ScanViewProps) {
@@ -334,6 +337,15 @@ export function ScanView({
               <RefreshCw className="h-3.5 w-3.5" />
             )}
             {isScanning ? "Сканирование..." : "Сканировать ПК"}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            title="Настройки приложения"
+            className="rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 transition-colors hover:border-zinc-700 hover:bg-zinc-800 hover:text-zinc-100"
+          >
+            <Settings className="h-4 w-4" />
           </button>
         </div>
       </header>

@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AddCustomGameRequest,
+  AppSettings,
   AutoBackupEvent,
   ConfigFileContent,
   ConfigFileInfo,
@@ -18,6 +19,7 @@ import type {
   ScanProgress,
   ScanResult,
   SnapshotRecord,
+  StorageInfo,
   WatcherStatus,
 } from "../types";
 
@@ -85,6 +87,34 @@ export async function toggleAutoBackup(
   enabled: boolean
 ): Promise<WatcherStatus> {
   return invoke<WatcherStatus>("toggle_auto_backup", { gameId, enabled });
+}
+
+export async function setGameBackupPolicy(
+  gameId: number,
+  maxAutoSnapshotsOverride: number | null,
+  autoCooldownMinutesOverride: number | null
+): Promise<GameWithPaths> {
+  return invoke<GameWithPaths>("set_game_backup_policy", {
+    gameId,
+    maxAutoSnapshotsOverride,
+    autoCooldownMinutesOverride,
+  });
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  return invoke<AppSettings>("get_settings");
+}
+
+export async function saveSettings(settings: AppSettings): Promise<AppSettings> {
+  return invoke<AppSettings>("save_settings", { settings });
+}
+
+export async function pruneAllAutoSnapshots(): Promise<number> {
+  return invoke<number>("prune_all_auto_snapshots");
+}
+
+export async function getStorageInfo(): Promise<StorageInfo> {
+  return invoke<StorageInfo>("get_storage_info");
 }
 
 export async function getWatcherStatus(): Promise<WatcherStatus> {

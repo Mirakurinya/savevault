@@ -7,7 +7,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    GameWithPaths, ImportGameRequest, ImportPathRequest, SavePathRecord, SnapshotRecord,
+    AppSettings, GameWithPaths, ImportGameRequest, ImportPathRequest, SavePathRecord,
+    SnapshotRecord,
 };
 
 pub struct NewSnapshot {
@@ -88,12 +89,39 @@ impl Database {
                 FOREIGN KEY (game_id) REFERENCES games(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_games_name ON games(name);
             CREATE INDEX IF NOT EXISTS idx_save_paths_game_id ON save_paths(game_id);
             CREATE INDEX IF NOT EXISTS idx_snapshots_game_id ON snapshots(game_id);
             CREATE INDEX IF NOT EXISTS idx_snapshots_created_at ON snapshots(created_at DESC);",
         )?;
 
+        Self::ensure_column_exists(&conn, "games", "max_auto_snapshots_override", "INTEGER")?;
+        Self::ensure_column_exists(&conn, "games", "auto_cooldown_minutes_override", "INTEGER")?;
+
+        Ok(())
+    }
+
+    fn ensure_column_exists(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        column_type: &str,
+    ) -> AppResult<()> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let existing: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !existing.iter().any(|col| col.eq_ignore_ascii_case(column)) {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {column_type}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -106,7 +134,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT g.id, g.name, g.steam_appid, g.source, g.auto_backup,
                     g.total_size_bytes, g.last_modified, g.created_at, g.updated_at,
-                    (SELECT COUNT(*) FROM snapshots s WHERE s.game_id = g.id) AS snapshot_count
+                    (SELECT COUNT(*) FROM snapshots s WHERE s.game_id = g.id) AS snapshot_count,
+                    g.max_auto_snapshots_override, g.auto_cooldown_minutes_override
              FROM games g
              ORDER BY COALESCE(g.last_modified, 0) DESC, g.name COLLATE NOCASE ASC",
         )?;
@@ -117,12 +146,18 @@ impl Database {
                 let auto_backup: i64 = row.get(4)?;
                 let total_size_bytes: i64 = row.get(5)?;
                 let snapshot_count: i64 = row.get(9)?;
+                let max_auto_override: Option<i64> = row.get(10)?;
+                let cooldown_override: Option<i64> = row.get(11)?;
                 Ok(GameWithPaths {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     steam_appid: steam_appid.and_then(|v| u64::try_from(v).ok()),
                     source: row.get(3)?,
                     auto_backup: auto_backup != 0,
+                    max_auto_snapshots_override: max_auto_override
+                        .and_then(|v| u32::try_from(v).ok()),
+                    auto_cooldown_minutes_override: cooldown_override
+                        .and_then(|v| u32::try_from(v).ok()),
                     total_size_bytes: u64::try_from(total_size_bytes).unwrap_or(0),
                     last_modified: row.get(6)?,
                     created_at: row.get(7)?,
@@ -376,7 +411,8 @@ impl Database {
             .query_row(
                 "SELECT g.id, g.name, g.steam_appid, g.source, g.auto_backup,
                         g.total_size_bytes, g.last_modified, g.created_at, g.updated_at,
-                        (SELECT COUNT(*) FROM snapshots s WHERE s.game_id = g.id) AS snapshot_count
+                        (SELECT COUNT(*) FROM snapshots s WHERE s.game_id = g.id) AS snapshot_count,
+                        g.max_auto_snapshots_override, g.auto_cooldown_minutes_override
                  FROM games g
                  WHERE g.id = ?1",
                 params![game_id],
@@ -385,12 +421,18 @@ impl Database {
                     let auto_backup: i64 = row.get(4)?;
                     let total_size_bytes: i64 = row.get(5)?;
                     let snapshot_count: i64 = row.get(9)?;
+                    let max_auto_override: Option<i64> = row.get(10)?;
+                    let cooldown_override: Option<i64> = row.get(11)?;
                     Ok(GameWithPaths {
                         id: row.get(0)?,
                         name: row.get(1)?,
                         steam_appid: steam_appid.and_then(|v| u64::try_from(v).ok()),
                         source: row.get(3)?,
                         auto_backup: auto_backup != 0,
+                        max_auto_snapshots_override: max_auto_override
+                            .and_then(|v| u32::try_from(v).ok()),
+                        auto_cooldown_minutes_override: cooldown_override
+                            .and_then(|v| u32::try_from(v).ok()),
                         total_size_bytes: u64::try_from(total_size_bytes).unwrap_or(0),
                         last_modified: row.get(6)?,
                         created_at: row.get(7)?,
@@ -785,6 +827,179 @@ impl Database {
     pub fn list_auto_backup_games(&self) -> AppResult<Vec<GameWithPaths>> {
         let games = self.list_games()?;
         Ok(games.into_iter().filter(|g| g.auto_backup).collect())
+    }
+
+    pub fn get_settings(&self) -> AppResult<AppSettings> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        let mut stmt = conn.prepare("SELECT key, value FROM app_settings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut settings = AppSettings::default();
+        for pair in rows {
+            let (key, val) = pair?;
+            match key.as_str() {
+                "max_auto_snapshots" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        settings.max_auto_snapshots = v;
+                    }
+                }
+                "auto_backup_cooldown_minutes" => {
+                    if let Ok(v) = val.parse::<u32>() {
+                        settings.auto_backup_cooldown_minutes = v;
+                    }
+                }
+                "minimize_to_tray" => {
+                    settings.minimize_to_tray = val == "1" || val.eq_ignore_ascii_case("true");
+                }
+                "launch_on_startup" => {
+                    settings.launch_on_startup = val == "1" || val.eq_ignore_ascii_case("true");
+                }
+                "start_minimized" => {
+                    settings.start_minimized = val == "1" || val.eq_ignore_ascii_case("true");
+                }
+                _ => {}
+            }
+        }
+
+        Ok(settings)
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> AppResult<AppSettings> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        let tx = conn.transaction()?;
+        let pairs = [
+            ("max_auto_snapshots", settings.max_auto_snapshots.to_string()),
+            (
+                "auto_backup_cooldown_minutes",
+                settings.auto_backup_cooldown_minutes.to_string(),
+            ),
+            (
+                "minimize_to_tray",
+                if settings.minimize_to_tray { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "launch_on_startup",
+                if settings.launch_on_startup { "1" } else { "0" }.to_string(),
+            ),
+            (
+                "start_minimized",
+                if settings.start_minimized { "1" } else { "0" }.to_string(),
+            ),
+        ];
+
+        for (k, v) in pairs {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(settings.clone())
+    }
+
+    pub fn set_game_backup_policy(
+        &self,
+        game_id: i64,
+        max_auto_snapshots_override: Option<u32>,
+        auto_cooldown_minutes_override: Option<u32>,
+    ) -> AppResult<GameWithPaths> {
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|err| AppError::Lock(err.to_string()))?;
+
+            let now = Utc::now().timestamp();
+            let affected = conn.execute(
+                "UPDATE games
+                 SET max_auto_snapshots_override = ?1,
+                     auto_cooldown_minutes_override = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![
+                    max_auto_snapshots_override.map(i64::from),
+                    auto_cooldown_minutes_override.map(i64::from),
+                    now,
+                    game_id
+                ],
+            )?;
+            if affected == 0 {
+                return Err(AppError::NotFound(format!("Игра с ID {game_id} не найдена")));
+            }
+        }
+        self.get_game(game_id)
+    }
+
+    pub fn get_latest_auto_snapshot_time(&self, game_id: i64) -> AppResult<Option<i64>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        let latest: Option<i64> = conn
+            .query_row(
+                "SELECT created_at
+                 FROM snapshots
+                 WHERE game_id = ?1 AND tag = 'auto'
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                params![game_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok(latest)
+    }
+
+    pub fn list_excess_auto_snapshots(
+        &self,
+        game_id: i64,
+        keep_limit: u32,
+    ) -> AppResult<Vec<SnapshotRecord>> {
+        if keep_limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at
+             FROM snapshots
+             WHERE game_id = ?1 AND tag = 'auto'
+             ORDER BY created_at DESC, id DESC
+             LIMIT -1 OFFSET ?2",
+        )?;
+
+        let excess = stmt
+            .query_map(params![game_id, i64::from(keep_limit)], Self::map_snapshot_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(excess)
+    }
+
+    pub fn get_total_snapshots_count(&self) -> AppResult<u64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     fn map_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRecord> {
