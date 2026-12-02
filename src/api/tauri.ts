@@ -5,6 +5,7 @@ import type {
   AddCustomGameRequest,
   AppSettings,
   AutoBackupEvent,
+  ChangeBackupsDirResult,
   ConfigFileContent,
   ConfigFileInfo,
   ConfigValidationResult,
@@ -21,6 +22,8 @@ import type {
   SnapshotConfigFile,
   SnapshotRecord,
   StorageInfo,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
   WatcherStatus,
 } from "../types";
 
@@ -116,6 +119,36 @@ export async function pruneAllAutoSnapshots(): Promise<number> {
 
 export async function getStorageInfo(): Promise<StorageInfo> {
   return invoke<StorageInfo>("get_storage_info");
+}
+
+export async function changeBackupsDir(
+  newDir: string | null,
+  moveExisting: boolean
+): Promise<ChangeBackupsDirResult> {
+  return invoke<ChangeBackupsDirResult>("change_backups_dir", {
+    newDir,
+    moveExisting,
+  });
+}
+
+export async function getAppVersion(): Promise<string> {
+  return invoke<string>("get_app_version");
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_for_updates");
+}
+
+export async function installUpdate(): Promise<void> {
+  return invoke<void>("install_update");
+}
+
+export async function onUpdateDownloadProgress(
+  handler: (progress: UpdateDownloadProgress) => void
+): Promise<UnlistenFn> {
+  return listen<UpdateDownloadProgress>("update-download-progress", (event) => {
+    handler(event.payload);
+  });
 }
 
 export async function getWatcherStatus(): Promise<WatcherStatus> {

@@ -52,7 +52,7 @@ impl SaveWatcher {
     pub fn start(
         app: AppHandle,
         db: Arc<Database>,
-        backups_dir: PathBuf,
+        default_backups_dir: PathBuf,
     ) -> AppResult<Arc<Self>> {
         let shared = Arc::new(Mutex::new(WatcherShared {
             rules: Vec::new(),
@@ -102,7 +102,7 @@ impl SaveWatcher {
             run_debounce_worker(
                 app,
                 db_for_worker,
-                backups_dir,
+                default_backups_dir,
                 shared_for_worker,
                 shutdown_rx,
             );
@@ -324,7 +324,7 @@ fn handle_fs_event(shared: &Arc<Mutex<WatcherShared>>, event: &Event) {
 fn run_debounce_worker(
     app: AppHandle,
     db: Arc<Database>,
-    backups_dir: PathBuf,
+    default_backups_dir: PathBuf,
     shared: Arc<Mutex<WatcherShared>>,
     shutdown_rx: mpsc::Receiver<()>,
 ) {
@@ -412,6 +412,7 @@ fn run_debounce_worker(
                 game.name
             };
 
+            let backups_dir = db.resolve_backups_dir(&default_backups_dir);
             match BackupEngine::create_snapshot(
                 &db,
                 &backups_dir,

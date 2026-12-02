@@ -1,22 +1,39 @@
 import { useEffect, useState } from "react";
 import {
   Check,
+  Download,
+  Eye,
+  EyeOff,
   FolderOpen,
+  FolderSync,
   HardDrive,
+  KeyRound,
   Loader2,
+  RefreshCw,
+  RotateCcw,
   Settings,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  changeBackupsDir,
+  checkForUpdates,
   extractErrorMessage,
+  getAppVersion,
   getSettings,
   getStorageInfo,
+  installUpdate,
   openPathInExplorer,
+  pickFolderDialog,
   pruneAllAutoSnapshots,
   saveSettings,
 } from "../api/tauri";
-import type { AppSettings, StorageInfo } from "../types";
+import type {
+  AppSettings,
+  StorageInfo,
+  UpdateCheckResult,
+  UpdateDownloadProgress,
+} from "../types";
 import { formatBytes } from "../utils/format";
 
 interface SettingsModalProps {
@@ -24,6 +41,9 @@ interface SettingsModalProps {
   onClose: () => void;
   onSettingsUpdated: (settings: AppSettings) => void;
   onPrunedSnapshots: () => Promise<void>;
+  updateProgress: UpdateDownloadProgress | null;
+  isInstallingUpdate: boolean;
+  onUpdateFound: (result: UpdateCheckResult) => void;
   onError: (message: string) => void;
 }
 
@@ -49,6 +69,9 @@ export function SettingsModal({
   onClose,
   onSettingsUpdated,
   onPrunedSnapshots,
+  updateProgress,
+  isInstallingUpdate,
+  onUpdateFound,
   onError,
 }: SettingsModalProps) {
   const [settings, setSettings] = useState<AppSettings>({
@@ -57,12 +80,26 @@ export function SettingsModal({
     minimizeToTray: true,
     launchOnStartup: false,
     startMinimized: true,
+    customBackupsDir: null,
+    githubUpdateToken: "",
   });
   const [storage, setStorage] = useState<StorageInfo | null>(null);
+  const [appVersion, setAppVersion] = useState<string>("");
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isPruning, setIsPruning] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const [pendingBackupsDir, setPendingBackupsDir] = useState<string | null | undefined>(
+    undefined
+  );
+  const [moveExistingOnChange, setMoveExistingOnChange] = useState(true);
+  const [isChangingDir, setIsChangingDir] = useState(false);
+
+  const [showToken, setShowToken] = useState(false);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [isStartingInstall, setIsStartingInstall] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
 
   useEffect(() => {
     if (!isOpen) {
@@ -71,15 +108,18 @@ export function SettingsModal({
 
     let active = true;
     setNotice(null);
+    setPendingBackupsDir(undefined);
+    setUpdateCheck(null);
     setIsLoading(true);
 
-    Promise.all([getSettings(), getStorageInfo()])
-      .then(([loadedSettings, loadedStorage]) => {
+    Promise.all([getSettings(), getStorageInfo(), getAppVersion()])
+      .then(([loadedSettings, loadedStorage, ver]) => {
         if (!active) {
           return;
         }
         setSettings(loadedSettings);
         setStorage(loadedStorage);
+        setAppVersion(ver);
       })
       .catch((err) => {
         if (active) {
@@ -120,6 +160,7 @@ export function SettingsModal({
           0,
           Math.min(1440, Math.floor(settings.autoBackupCooldownMinutes))
         ),
+        githubUpdateToken: settings.githubUpdateToken.trim(),
       };
       const saved = await saveSettings(normalized);
       setSettings(saved);
@@ -129,6 +170,41 @@ export function SettingsModal({
       onError(extractErrorMessage(err));
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handlePickBackupsFolder = async () => {
+    try {
+      const picked = await pickFolderDialog();
+      if (picked) {
+        setPendingBackupsDir(picked);
+        setMoveExistingOnChange((storage?.totalSnapshotsCount ?? 0) > 0);
+      }
+    } catch (err) {
+      onError(extractErrorMessage(err));
+    }
+  };
+
+  const handleConfirmChangeBackupsDir = async () => {
+    if (pendingBackupsDir === undefined) {
+      return;
+    }
+    setNotice(null);
+    setIsChangingDir(true);
+    try {
+      const res = await changeBackupsDir(pendingBackupsDir, moveExistingOnChange);
+      setStorage(res.storage);
+      setSettings((prev) => ({
+        ...prev,
+        customBackupsDir: res.storage.isCustomDir ? res.storage.backupsDir : null,
+      }));
+      setPendingBackupsDir(undefined);
+      setNotice(res.message);
+      await onPrunedSnapshots();
+    } catch (err) {
+      onError(extractErrorMessage(err));
+    } finally {
+      setIsChangingDir(false);
     }
   };
 
@@ -144,7 +220,7 @@ export function SettingsModal({
       await onPrunedSnapshots();
       setNotice(
         removed > 0
-          ? `Удалено старых автобэкапов: ${removed}. Ручные и защитные снапшоты сохранены.`
+          ? `Удалено старых автобэкапов: ${removed}. Ручные, закрепленные и защитные снапшоты сохранены.`
           : "Лишних автобэкапов сверх лимита не найдено."
       );
     } catch (err) {
@@ -165,6 +241,42 @@ export function SettingsModal({
     }
   };
 
+  const handleCheckUpdates = async () => {
+    setNotice(null);
+    setUpdateCheck(null);
+    setIsCheckingUpdate(true);
+    try {
+      const saved = await saveSettings({
+        ...settings,
+        githubUpdateToken: settings.githubUpdateToken.trim(),
+      });
+      setSettings(saved);
+      onSettingsUpdated(saved);
+
+      const res = await checkForUpdates();
+      setUpdateCheck(res);
+      if (res.available) {
+        onUpdateFound(res);
+      }
+    } catch (err) {
+      onError(extractErrorMessage(err));
+    } finally {
+      setIsCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setIsStartingInstall(true);
+    try {
+      await installUpdate();
+    } catch (err) {
+      onError(extractErrorMessage(err));
+      setIsStartingInstall(false);
+    }
+  };
+
+  const installing = isStartingInstall || isInstallingUpdate;
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
       <div className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-xl border border-zinc-800 bg-zinc-950 shadow-2xl">
@@ -176,7 +288,7 @@ export function SettingsModal({
                 Настройки SaveVault
               </h3>
               <p className="text-xs text-zinc-500">
-                Ротация автобэкапов, кулдаун, системный трей и автозапуск Windows
+                Хранилище, автобэкап, системный трей, автозапуск и обновления
               </p>
             </div>
           </div>
@@ -246,9 +358,8 @@ export function SettingsModal({
                     ))}
                   </div>
                   <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">
-                    При превышении лимита удаляются только самые старые архивы с тегом «Авто».
-                    Ручные снапшоты и защитные бэкапы («Перед откатом», «Перед конфигом»)
-                    никогда не удаляются автоматически. Значение 0 отключает лимит.
+                    Удаляются только самые старые незакрепленные архивы с тегом «Авто». Ручные,
+                    закрепленные и защитные бэкапы не затрагиваются. Значение 0 отключает лимит.
                   </p>
                 </div>
 
@@ -300,12 +411,137 @@ export function SettingsModal({
                   </div>
                   <p className="mt-2 text-[11px] leading-relaxed text-zinc-500">
                     Защита от частых квиксейвов: не чаще одного автобэкапа за указанный
-                    интервал. Если файлы менялись во время кулдауна, актуальное состояние
-                    автоматически сохранится сразу по его завершении. Значение 0 оставляет
-                    только debounce 5 секунд.
+                    интервал. Изменения за время кулдауна сохранятся автоматически после его
+                    окончания.
                   </p>
                 </div>
               </section>
+
+              {storage && (
+                <section className="space-y-3 rounded-lg border border-zinc-800/80 bg-zinc-900/35 p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-zinc-300 uppercase">
+                        <HardDrive className="h-3.5 w-3.5 text-zinc-500" />
+                        Папка хранения бэкапов
+                        {storage.isCustomDir && (
+                          <span className="rounded border border-indigo-500/30 bg-indigo-500/15 px-1.5 py-0.2 text-[10px] font-medium text-indigo-300 normal-case">
+                            Пользовательская
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 text-xs text-zinc-300">
+                        Занято:{" "}
+                        <span className="font-mono-path font-semibold text-zinc-100">
+                          {formatBytes(storage.totalBackupsBytes)}
+                        </span>
+                        <span className="mx-2 text-zinc-700">|</span>
+                        Снапшотов: {storage.totalSnapshotsCount}
+                      </div>
+                      <div
+                        className="font-mono-path mt-1 truncate text-[11px] text-zinc-400"
+                        title={storage.backupsDir}
+                      >
+                        {storage.backupsDir}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handlePickBackupsFolder}
+                        disabled={isChangingDir}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 hover:border-indigo-500/50 hover:bg-indigo-500/15"
+                      >
+                        <FolderSync className="h-3.5 w-3.5" />
+                        Выбрать папку...
+                      </button>
+                      {storage.isCustomDir && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingBackupsDir(null);
+                            setMoveExistingOnChange(storage.totalSnapshotsCount > 0);
+                          }}
+                          disabled={isChangingDir}
+                          title="Вернуть папку по умолчанию"
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          По умолчанию
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleOpenBackupsDir}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        Открыть
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePruneNow}
+                        disabled={isPruning || settings.maxAutoSnapshots === 0}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:border-amber-500/40 hover:text-amber-200 disabled:opacity-40"
+                      >
+                        {isPruning ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
+                        Очистить авто
+                      </button>
+                    </div>
+                  </div>
+
+                  {pendingBackupsDir !== undefined && (
+                    <div className="rounded-md border border-indigo-500/30 bg-indigo-500/10 p-3 text-xs">
+                      <div className="font-medium text-indigo-200">
+                        {pendingBackupsDir === null
+                          ? "Вернуть папку бэкапов по умолчанию:"
+                          : "Новая папка для бэкапов:"}
+                      </div>
+                      <div className="font-mono-path mt-1 truncate text-[11px] text-zinc-200">
+                        {pendingBackupsDir ?? storage.defaultBackupsDir}
+                      </div>
+                      {storage.totalSnapshotsCount > 0 && (
+                        <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-xs text-zinc-200 select-none">
+                          <input
+                            type="checkbox"
+                            checked={moveExistingOnChange}
+                            onChange={(e) => setMoveExistingOnChange(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-900 accent-indigo-500"
+                          />
+                          Перенести существующие архивы ({storage.totalSnapshotsCount} шт.) в
+                          новую папку
+                        </label>
+                      )}
+                      <div className="mt-3 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleConfirmChangeBackupsDir}
+                          disabled={isChangingDir}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500 px-3 py-1 font-medium text-white hover:bg-indigo-400 disabled:opacity-50"
+                        >
+                          {isChangingDir && (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          )}
+                          Применить
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingBackupsDir(undefined)}
+                          disabled={isChangingDir}
+                          className="rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-zinc-300 hover:bg-zinc-800"
+                        >
+                          Отмена
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
 
               <section className="space-y-3 rounded-lg border border-zinc-800/80 bg-zinc-900/35 p-4">
                 <h4 className="text-xs font-semibold tracking-wide text-zinc-300 uppercase">
@@ -414,56 +650,128 @@ export function SettingsModal({
                 </div>
               </section>
 
-              {storage && (
-                <section className="rounded-lg border border-zinc-800/80 bg-zinc-900/35 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2 text-xs font-semibold text-zinc-300 uppercase">
-                        <HardDrive className="h-3.5 w-3.5 text-zinc-500" />
-                        Хранилище архивов
-                      </div>
-                      <div className="mt-1.5 text-xs text-zinc-300">
-                        Занято:{" "}
-                        <span className="font-mono-path font-semibold text-zinc-100">
-                          {formatBytes(storage.totalBackupsBytes)}
-                        </span>
-                        <span className="mx-2 text-zinc-700">|</span>
-                        Снапшотов: {storage.totalSnapshotsCount}
-                      </div>
-                      <div
-                        className="font-mono-path mt-1 truncate text-[11px] text-zinc-500"
-                        title={storage.backupsDir}
-                      >
-                        {storage.backupsDir}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleOpenBackupsDir}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        Папка архивов
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handlePruneNow}
-                        disabled={isPruning || settings.maxAutoSnapshots === 0}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 hover:border-amber-500/40 hover:text-amber-200 disabled:opacity-40"
-                      >
-                        {isPruning ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-3.5 w-3.5" />
-                        )}
-                        Очистить лишние авто
-                      </button>
-                    </div>
+              <section className="space-y-3 rounded-lg border border-zinc-800/80 bg-zinc-900/35 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold tracking-wide text-zinc-300 uppercase">
+                      Обновления приложения
+                    </h4>
+                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                      Текущая версия:{" "}
+                      <span className="font-mono-path text-zinc-300">
+                        v{appVersion || "1.0.0"}
+                      </span>{" "}
+                      · Проверка цифровой подписи включена
+                    </p>
                   </div>
-                </section>
-              )}
+
+                  <button
+                    type="button"
+                    onClick={handleCheckUpdates}
+                    disabled={isCheckingUpdate || installing}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-indigo-500/50 hover:bg-indigo-500/15 disabled:opacity-50"
+                  >
+                    {isCheckingUpdate ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    Проверить обновления
+                  </button>
+                </div>
+
+                <div>
+                  <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+                    <KeyRound className="h-3.5 w-3.5 text-zinc-500" />
+                    GitHub Token (для приватного репозитория)
+                  </label>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <input
+                      type={showToken ? "text" : "password"}
+                      value={settings.githubUpdateToken}
+                      onChange={(e) =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          githubUpdateToken: e.target.value,
+                        }))
+                      }
+                      placeholder="github_pat_... (не требуется для публичного репозитория)"
+                      className="font-mono-path flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-indigo-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowToken((prev) => !prev)}
+                      title={showToken ? "Скрыть токен" : "Показать токен"}
+                      className="rounded-md border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    >
+                      {showToken ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-500">
+                    Хранится только локально в вашей базе SQLite. Создайте Fine-grained PAT с
+                    правом Contents: Read-only для репозитория Mirakurinya/savevault. Если
+                    сделаете репозиторий публичным — поле можно оставить пустым.
+                  </p>
+                </div>
+
+                {updateCheck && (
+                  <div
+                    className={`rounded-md border p-3 text-xs ${
+                      updateCheck.available
+                        ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-100"
+                        : updateCheck.needsTokenHint
+                          ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-300"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{updateCheck.message}</span>
+                      {updateCheck.available && (
+                        <button
+                          type="button"
+                          onClick={handleInstallUpdate}
+                          disabled={installing}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500 px-3 py-1 font-medium text-white hover:bg-indigo-400 disabled:opacity-50"
+                        >
+                          {installing ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          {installing ? "Установка..." : "Обновить и перезапустить"}
+                        </button>
+                      )}
+                    </div>
+                    {updateCheck.releaseNotes && (
+                      <p className="mt-1.5 text-[11px] whitespace-pre-wrap text-zinc-400">
+                        {updateCheck.releaseNotes}
+                      </p>
+                    )}
+                    {installing && updateProgress && (
+                      <div className="mt-2.5">
+                        <div className="flex items-center justify-between text-[11px] text-indigo-200">
+                          <span>
+                            {updateProgress.stage === "installing"
+                              ? "Проверка подписи и установка..."
+                              : "Скачивание обновления..."}
+                          </span>
+                          <span className="font-mono-path">{updateProgress.percent}%</span>
+                        </div>
+                        <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                          <div
+                            className="h-full rounded-full bg-indigo-400 transition-all duration-200"
+                            style={{ width: `${Math.max(4, updateProgress.percent)}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
 
               {notice && (
                 <div className="flex items-center justify-between rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">

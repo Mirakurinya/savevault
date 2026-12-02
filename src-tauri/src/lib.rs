@@ -6,6 +6,7 @@ mod error;
 mod manifest;
 mod models;
 mod scanner;
+mod updater;
 mod watcher;
 
 use std::path::{Path, PathBuf};
@@ -23,18 +24,24 @@ use crate::db::Database;
 use crate::error::{AppError, AppResult};
 use crate::manifest::ManifestCache;
 use crate::models::{
-    AddCustomGameRequest, AppSettings, ConfigFileContent, ConfigFileInfo, ConfigValidationResult,
-    CreateSnapshotResult, DiscoveredGame, GameChangeStatus, GameWithPaths, ImportGameRequest,
-    ManifestStatus, RestoreSnapshotResult, SaveConfigResult, ScanResult, SnapshotConfigFile,
-    SnapshotRecord, StorageInfo, WatcherStatus,
+    AddCustomGameRequest, AppSettings, ChangeBackupsDirResult, ConfigFileContent, ConfigFileInfo,
+    ConfigValidationResult, CreateSnapshotResult, DiscoveredGame, GameChangeStatus, GameWithPaths,
+    ImportGameRequest, ManifestStatus, RestoreSnapshotResult, SaveConfigResult, ScanResult,
+    SnapshotConfigFile, SnapshotRecord, StorageInfo, UpdateCheckResult, WatcherStatus,
 };
 use crate::watcher::SaveWatcher;
 
 pub struct AppState {
     pub db: Arc<Database>,
     pub manifest_cache: Arc<ManifestCache>,
-    pub backups_dir: PathBuf,
+    pub default_backups_dir: PathBuf,
     pub watcher: Arc<SaveWatcher>,
+}
+
+impl AppState {
+    fn current_backups_dir(&self) -> PathBuf {
+        self.db.resolve_backups_dir(&self.default_backups_dir)
+    }
 }
 
 #[tauri::command]
@@ -204,9 +211,24 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> AppResult
 }
 
 #[tauri::command]
+async fn change_backups_dir(
+    state: State<'_, AppState>,
+    new_dir: Option<String>,
+    move_existing: bool,
+) -> AppResult<ChangeBackupsDirResult> {
+    let db = Arc::clone(&state.db);
+    let default_dir = state.default_backups_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        BackupEngine::change_backups_dir(&db, &default_dir, new_dir.as_deref(), move_existing)
+    })
+    .await
+    .map_err(|err| AppError::Other(err.to_string()))?
+}
+
+#[tauri::command]
 async fn prune_all_auto_snapshots(state: State<'_, AppState>) -> AppResult<usize> {
     let db = Arc::clone(&state.db);
-    let backups_dir = state.backups_dir.clone();
+    let backups_dir = state.current_backups_dir();
     tokio::task::spawn_blocking(move || {
         let settings = db.get_settings()?;
         let games = db.list_games()?;
@@ -229,18 +251,28 @@ async fn prune_all_auto_snapshots(state: State<'_, AppState>) -> AppResult<usize
 #[tauri::command]
 async fn get_storage_info(state: State<'_, AppState>) -> AppResult<StorageInfo> {
     let db = Arc::clone(&state.db);
-    let backups_dir = state.backups_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let total_backups_bytes = BackupEngine::calculate_backups_size(&backups_dir);
-        let total_snapshots_count = db.get_total_snapshots_count()?;
-        Ok(StorageInfo {
-            backups_dir: backups_dir.to_string_lossy().to_string(),
-            total_backups_bytes,
-            total_snapshots_count,
-        })
-    })
-    .await
-    .map_err(|err| AppError::Other(err.to_string()))?
+    let default_dir = state.default_backups_dir.clone();
+    tokio::task::spawn_blocking(move || BackupEngine::get_storage_info(&db, &default_dir))
+        .await
+        .map_err(|err| AppError::Other(err.to_string()))?
+}
+
+#[tauri::command]
+fn get_app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<UpdateCheckResult> {
+    updater::check_for_updates(&app, &state.db).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    updater::download_and_install_update(&app, &state.db).await
 }
 
 #[tauri::command]
@@ -282,7 +314,7 @@ async fn create_snapshot(
     note: String,
 ) -> AppResult<CreateSnapshotResult> {
     let db = Arc::clone(&state.db);
-    let backups_dir = state.backups_dir.clone();
+    let backups_dir = state.current_backups_dir();
     tokio::task::spawn_blocking(move || {
         BackupEngine::create_snapshot(&db, &backups_dir, game_id, &tag, &note, false)
     })
@@ -297,7 +329,7 @@ async fn restore_snapshot(
     snapshot_id: i64,
 ) -> AppResult<RestoreSnapshotResult> {
     let db = Arc::clone(&state.db);
-    let backups_dir = state.backups_dir.clone();
+    let backups_dir = state.current_backups_dir();
     let watcher = Arc::clone(&state.watcher);
     tokio::task::spawn_blocking(move || {
         watcher.suppress_game(game_id, Duration::from_secs(120));
@@ -312,9 +344,14 @@ async fn restore_snapshot(
 #[tauri::command]
 async fn delete_snapshot(state: State<'_, AppState>, snapshot_id: i64) -> AppResult<()> {
     let db = Arc::clone(&state.db);
-    let backups_dir = state.backups_dir.clone();
+    let current_dir = state.current_backups_dir();
+    let default_dir = state.default_backups_dir.clone();
     tokio::task::spawn_blocking(move || {
-        BackupEngine::delete_snapshot(&db, &backups_dir, snapshot_id)
+        BackupEngine::delete_snapshot_with_roots(
+            &db,
+            &[current_dir.as_path(), default_dir.as_path()],
+            snapshot_id,
+        )
     })
     .await
     .map_err(|err| AppError::Other(err.to_string()))?
@@ -390,7 +427,7 @@ async fn save_config_file(
     content: String,
 ) -> AppResult<SaveConfigResult> {
     let db = Arc::clone(&state.db);
-    let backups_dir = state.backups_dir.clone();
+    let backups_dir = state.current_backups_dir();
     let watcher = Arc::clone(&state.watcher);
     tokio::task::spawn_blocking(move || {
         watcher.suppress_game(game_id, Duration::from_secs(60));
@@ -472,25 +509,30 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&app_data_dir)?;
 
             let db_path = app_data_dir.join("savevault.db");
             let cache_dir = app_data_dir.join("cache");
-            let backups_dir = app_data_dir.join("backups");
+            let default_backups_dir = app_data_dir.join("backups");
             std::fs::create_dir_all(&cache_dir)?;
-            std::fs::create_dir_all(&backups_dir)?;
+            std::fs::create_dir_all(&default_backups_dir)?;
 
             let db = Arc::new(Database::open(&db_path)?);
             let manifest_cache = Arc::new(ManifestCache::new(cache_dir));
-            let watcher =
-                SaveWatcher::start(app.handle().clone(), Arc::clone(&db), backups_dir.clone())?;
+            let watcher = SaveWatcher::start(
+                app.handle().clone(),
+                Arc::clone(&db),
+                default_backups_dir.clone(),
+            )?;
 
             app.manage(AppState {
                 db,
                 manifest_cache,
-                backups_dir,
+                default_backups_dir,
                 watcher,
             });
 
@@ -530,8 +572,12 @@ pub fn run() {
             set_game_backup_policy,
             get_settings,
             save_settings,
+            change_backups_dir,
             prune_all_auto_snapshots,
             get_storage_info,
+            get_app_version,
+            check_for_updates,
+            install_update,
             get_watcher_status,
             sync_watcher,
             get_manifest_status,

@@ -167,6 +167,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     pub launch_on_startup: bool,
     pub start_minimized: bool,
+    #[serde(default)]
+    pub custom_backups_dir: Option<String>,
+    #[serde(default)]
+    pub github_update_token: String,
 }
 
 impl Default for AppSettings {
@@ -177,6 +181,8 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             launch_on_startup: false,
             start_minimized: true,
+            custom_backups_dir: None,
+            github_update_token: String::new(),
         }
     }
 }
@@ -185,8 +191,39 @@ impl Default for AppSettings {
 #[serde(rename_all = "camelCase")]
 pub struct StorageInfo {
     pub backups_dir: String,
+    pub default_backups_dir: String,
+    pub is_custom_dir: bool,
     pub total_backups_bytes: u64,
     pub total_snapshots_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeBackupsDirResult {
+    pub storage: StorageInfo,
+    pub moved_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub available: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_notes: Option<String>,
+    pub pub_date: Option<String>,
+    pub needs_token_hint: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgress {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

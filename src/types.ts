@@ -204,10 +204,37 @@ export interface AppSettings {
   minimizeToTray: boolean;
   launchOnStartup: boolean;
   startMinimized: boolean;
+  customBackupsDir: string | null;
+  githubUpdateToken: string;
 }
 
 export interface StorageInfo {
   backupsDir: string;
+  defaultBackupsDir: string;
+  isCustomDir: boolean;
   totalBackupsBytes: number;
   totalSnapshotsCount: number;
+}
+
+export interface ChangeBackupsDirResult {
+  storage: StorageInfo;
+  movedCount: number;
+  message: string;
+}
+
+export interface UpdateCheckResult {
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseNotes: string | null;
+  pubDate: string | null;
+  needsTokenHint: boolean;
+  message: string;
+}
+
+export interface UpdateDownloadProgress {
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number;
 }

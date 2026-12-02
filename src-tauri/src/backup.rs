@@ -14,7 +14,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::db::{Database, NewSnapshot};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreateSnapshotResult, GameChangeStatus, RestoreSnapshotResult, SavePathRecord, SnapshotRecord,
+    ChangeBackupsDirResult, CreateSnapshotResult, GameChangeStatus, RestoreSnapshotResult,
+    SavePathRecord, SnapshotRecord, StorageInfo,
 };
 
 const ARCHIVE_MANIFEST_NAME: &str = "_savevault_manifest.json";
@@ -288,9 +289,30 @@ impl BackupEngine {
     }
 
     pub fn delete_snapshot(db: &Database, backups_dir: &Path, snapshot_id: i64) -> AppResult<()> {
+        Self::delete_snapshot_with_roots(db, &[backups_dir], snapshot_id)
+    }
+
+    pub fn delete_snapshot_with_roots(
+        db: &Database,
+        allowed_roots: &[&Path],
+        snapshot_id: i64,
+    ) -> AppResult<()> {
         let deleted = db.delete_snapshot(snapshot_id)?;
         let archive_path = PathBuf::from(&deleted.archive_path);
-        if archive_path.is_file() && is_inside_dir(&archive_path, backups_dir) {
+        let is_safe_archive = archive_path.is_file()
+            && archive_path
+                .extension()
+                .map(|e| e.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false)
+            && (allowed_roots
+                .iter()
+                .any(|root| is_inside_dir(&archive_path, root))
+                || archive_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().starts_with("game_"))
+                    .unwrap_or(false));
+        if is_safe_archive {
             fs::remove_file(&archive_path)?;
         }
         Ok(())
@@ -315,24 +337,157 @@ impl BackupEngine {
         Ok(removed)
     }
 
-    pub fn calculate_backups_size(backups_dir: &Path) -> u64 {
-        if !backups_dir.is_dir() {
-            return 0;
-        }
-        let mut total = 0u64;
-        for entry in WalkDir::new(backups_dir)
-            .max_depth(4)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if entry.file_type().is_file() {
-                if let Ok(meta) = entry.metadata() {
-                    total = total.saturating_add(meta.len());
+    pub fn get_storage_info(db: &Database, default_backups_dir: &Path) -> AppResult<StorageInfo> {
+        let settings = db.get_settings()?;
+        let effective_dir = db.resolve_backups_dir(default_backups_dir);
+        let snapshots = db.list_all_snapshots()?;
+        let total_snapshots_count = snapshots.len() as u64;
+
+        let mut total_bytes = 0u64;
+        let mut counted_files: HashSet<String> = HashSet::new();
+        for snap in &snapshots {
+            let p = Path::new(&snap.archive_path);
+            if p.is_file() && counted_files.insert(normalize_compare_path(p)) {
+                if let Ok(meta) = fs::metadata(p) {
+                    total_bytes = total_bytes.saturating_add(meta.len());
                 }
             }
         }
-        total
+
+        let is_custom_dir = settings
+            .custom_backups_dir
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            && normalize_compare_path(&effective_dir)
+                != normalize_compare_path(default_backups_dir);
+
+        Ok(StorageInfo {
+            backups_dir: effective_dir.to_string_lossy().to_string(),
+            default_backups_dir: default_backups_dir.to_string_lossy().to_string(),
+            is_custom_dir,
+            total_backups_bytes: total_bytes,
+            total_snapshots_count,
+        })
+    }
+
+    pub fn change_backups_dir(
+        db: &Database,
+        default_backups_dir: &Path,
+        new_dir_opt: Option<&str>,
+        move_existing: bool,
+    ) -> AppResult<ChangeBackupsDirResult> {
+        let cleaned_opt = new_dir_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let target_dir = cleaned_opt
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_backups_dir.to_path_buf());
+
+        let tracked_paths = db.get_tracked_paths()?;
+        let target_norm = normalize_compare_path(&target_dir);
+        for tracked in &tracked_paths {
+            let tracked_norm = normalize_compare_path(Path::new(tracked));
+            if target_norm == tracked_norm
+                || is_norm_descendant(&target_norm, &tracked_norm)
+                || is_norm_descendant(&tracked_norm, &target_norm)
+            {
+                return Err(AppError::Validation(
+                    "Выбранная папка пересекается с отслеживаемой папкой сохранений игры — выберите другой каталог."
+                        .to_string(),
+                ));
+            }
+        }
+
+        fs::create_dir_all(&target_dir)?;
+        verify_dir_writable(&target_dir)?;
+
+        let mut moved_count = 0usize;
+        if move_existing {
+            let snapshots = db.list_all_snapshots()?;
+            let mut old_game_dirs: HashSet<PathBuf> = HashSet::new();
+
+            for snap in snapshots {
+                let old_path = PathBuf::from(&snap.archive_path);
+                if !old_path.is_file() {
+                    continue;
+                }
+                let dest_game_dir = target_dir.join(format!("game_{}", snap.game_id));
+                fs::create_dir_all(&dest_game_dir)?;
+
+                let file_name = old_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("snapshot_{}.zip", snap.id));
+
+                let mut dest_path = dest_game_dir.join(&file_name);
+                if normalize_compare_path(&old_path) == normalize_compare_path(&dest_path) {
+                    continue;
+                }
+
+                let mut suffix = 1u32;
+                while dest_path.exists() {
+                    let stem = old_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| format!("snapshot_{}", snap.id));
+                    dest_path = dest_game_dir.join(format!("{stem}_{suffix}.zip"));
+                    suffix += 1;
+                }
+
+                let expected_len = fs::metadata(&old_path)?.len();
+                let copied_len = fs::copy(&old_path, &dest_path)?;
+                if copied_len != expected_len {
+                    let _ = fs::remove_file(&dest_path);
+                    return Err(AppError::Other(format!(
+                        "Ошибка проверки размера при переносе архива {}",
+                        file_name
+                    )));
+                }
+
+                let dest_str = dest_path.to_string_lossy().to_string();
+                if let Err(err) = db.update_snapshot_archive_path(snap.id, &dest_str) {
+                    let _ = fs::remove_file(&dest_path);
+                    return Err(err);
+                }
+
+                if let Some(parent) = old_path.parent() {
+                    old_game_dirs.insert(parent.to_path_buf());
+                }
+                let _ = fs::remove_file(&old_path);
+                moved_count += 1;
+            }
+
+            for old_dir in old_game_dirs {
+                if let Ok(mut iter) = fs::read_dir(&old_dir) {
+                    if iter.next().is_none() {
+                        let _ = fs::remove_dir(&old_dir);
+                    }
+                }
+            }
+        }
+
+        let store_custom = cleaned_opt.as_deref().filter(|p| {
+            normalize_compare_path(Path::new(p)) != normalize_compare_path(default_backups_dir)
+        });
+        db.set_custom_backups_dir(store_custom)?;
+
+        let storage = Self::get_storage_info(db, default_backups_dir)?;
+        let message = if move_existing && moved_count > 0 {
+            format!("Папка бэкапов обновлена. Перенесено архивов: {moved_count}.")
+        } else {
+            "Папка для новых бэкапов обновлена.".to_string()
+        };
+
+        Ok(ChangeBackupsDirResult {
+            storage,
+            moved_count,
+            message,
+        })
     }
 
     pub fn read_file_bytes_from_snapshot(
@@ -411,6 +566,24 @@ fn normalize_compare_path(path: &Path) -> String {
     let raw = resolved.to_string_lossy().replace('/', "\\");
     let stripped = raw.trim().strip_prefix("\\\\?\\").unwrap_or(raw.trim());
     stripped.trim_end_matches('\\').to_lowercase()
+}
+
+fn is_norm_descendant(child: &str, parent: &str) -> bool {
+    child.len() > parent.len()
+        && child.starts_with(parent)
+        && child.as_bytes().get(parent.len()) == Some(&b'\\')
+}
+
+fn verify_dir_writable(dir: &Path) -> AppResult<()> {
+    let probe = dir.join(format!(
+        ".savevault_write_probe_{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let mut f = File::create(&probe)?;
+    f.write_all(b"ok")?;
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    Ok(())
 }
 
 fn write_state_snapshot(
@@ -1279,6 +1452,82 @@ mod tests {
                         assert!(db.set_snapshot_pinned(auto_snap.id, false).is_ok());
                         assert!(BackupEngine::delete_snapshot(&db, &backups_dir, auto_snap.id).is_ok());
                     }
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrates_backup_archives_to_custom_folder_and_updates_db() {
+        let root = make_temp_root("snap_migrate");
+        let save_dir = root.join("saves");
+        let default_backups = root.join("default_backups");
+        let custom_backups = root.join("custom_backups");
+        let db_path = root.join("test.db");
+
+        assert!(fs::create_dir_all(&save_dir).is_ok());
+        assert!(fs::create_dir_all(&default_backups).is_ok());
+        assert!(fs::write(save_dir.join("data.sav"), b"hello-world").is_ok());
+
+        let db_res = Database::open(&db_path);
+        assert!(db_res.is_ok());
+        if let Ok(db) = db_res {
+            let imported = db.import_games(&[ImportGameRequest {
+                name: "Migrate Game".to_string(),
+                steam_appid: None,
+                source: "manual".to_string(),
+                total_size_bytes: 11,
+                last_modified: None,
+                paths: vec![ImportPathRequest {
+                    path: save_dir.to_string_lossy().to_string(),
+                    path_type: "directory".to_string(),
+                    category: "save".to_string(),
+                    size_bytes: 11,
+                    last_modified: None,
+                }],
+            }]);
+            assert!(imported.is_ok());
+            if let Ok(games) = imported {
+                let game_id = games[0].id;
+                let created = BackupEngine::create_snapshot(
+                    &db,
+                    &default_backups,
+                    game_id,
+                    "manual",
+                    "initial",
+                    false,
+                );
+                assert!(created.is_ok());
+
+                let overlap_err = BackupEngine::change_backups_dir(
+                    &db,
+                    &default_backups,
+                    Some(&save_dir.to_string_lossy()),
+                    true,
+                );
+                assert!(overlap_err.is_err());
+
+                let migrated = BackupEngine::change_backups_dir(
+                    &db,
+                    &default_backups,
+                    Some(&custom_backups.to_string_lossy()),
+                    true,
+                );
+                assert!(migrated.is_ok());
+                if let Ok(res) = migrated {
+                    assert_eq!(res.moved_count, 1);
+                    assert!(res.storage.is_custom_dir);
+                }
+
+                let snaps = db.list_snapshots(game_id);
+                assert!(snaps.is_ok());
+                if let Ok(list) = snaps {
+                    assert_eq!(list.len(), 1);
+                    let moved_path = PathBuf::from(&list[0].archive_path);
+                    assert!(moved_path.is_file());
+                    assert!(is_inside_dir(&moved_path, &custom_backups));
                 }
             }
         }

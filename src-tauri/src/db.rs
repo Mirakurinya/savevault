@@ -891,6 +891,17 @@ impl Database {
                 "start_minimized" => {
                     settings.start_minimized = val == "1" || val.eq_ignore_ascii_case("true");
                 }
+                "custom_backups_dir" => {
+                    let trimmed = val.trim();
+                    settings.custom_backups_dir = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                "github_update_token" => {
+                    settings.github_update_token = val.trim().to_string();
+                }
                 _ => {}
             }
         }
@@ -923,6 +934,19 @@ impl Database {
                 "start_minimized",
                 if settings.start_minimized { "1" } else { "0" }.to_string(),
             ),
+            (
+                "custom_backups_dir",
+                settings
+                    .custom_backups_dir
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            ),
+            (
+                "github_update_token",
+                settings.github_update_token.trim().to_string(),
+            ),
         ];
 
         for (k, v) in pairs {
@@ -935,6 +959,66 @@ impl Database {
 
         tx.commit()?;
         Ok(settings.clone())
+    }
+
+    pub fn set_custom_backups_dir(&self, dir: Option<&str>) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        let val = dir.unwrap_or("").trim();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('custom_backups_dir', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![val],
+        )?;
+        Ok(())
+    }
+
+    pub fn resolve_backups_dir(&self, default_dir: &Path) -> std::path::PathBuf {
+        self.get_settings()
+            .ok()
+            .and_then(|s| s.custom_backups_dir)
+            .map(|p| std::path::PathBuf::from(p.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| default_dir.to_path_buf())
+    }
+
+    pub fn list_all_snapshots(&self) -> AppResult<Vec<SnapshotRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, game_id, archive_path, content_hash, size_bytes, file_count, tag, note, created_at, pinned
+             FROM snapshots
+             ORDER BY id ASC",
+        )?;
+
+        let rows = stmt
+            .query_map([], Self::map_snapshot_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(rows)
+    }
+
+    pub fn update_snapshot_archive_path(
+        &self,
+        snapshot_id: i64,
+        new_archive_path: &str,
+    ) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|err| AppError::Lock(err.to_string()))?;
+
+        conn.execute(
+            "UPDATE snapshots SET archive_path = ?1 WHERE id = ?2",
+            params![new_archive_path, snapshot_id],
+        )?;
+        Ok(())
     }
 
     pub fn set_game_backup_policy(
@@ -1018,16 +1102,6 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(excess)
-    }
-
-    pub fn get_total_snapshots_count(&self) -> AppResult<u64> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|err| AppError::Lock(err.to_string()))?;
-
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM snapshots", [], |row| row.get(0))?;
-        Ok(u64::try_from(count).unwrap_or(0))
     }
 
     fn map_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRecord> {
